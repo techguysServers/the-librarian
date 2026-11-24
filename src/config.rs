@@ -18,12 +18,30 @@ pub enum Target {
 }
 
 impl Target {
+    pub const ALL: [Target; 5] = [
+        Target::Claude,
+        Target::Cursor,
+        Target::Codex,
+        Target::Gemini,
+        Target::Agents,
+    ];
+
     pub const ALL_PRIMARY: [Target; 4] = [
         Target::Claude,
         Target::Cursor,
         Target::Codex,
         Target::Gemini,
     ];
+
+    /// The target whose folder holds this target's skills. Codex reads personal skills from the
+    /// shared `~/.agents/skills` (https://developers.openai.com/codex/skills), so its skills are
+    /// installed and recorded under `agents`: one copy even when both are targeted.
+    pub fn skill_home(self) -> Target {
+        match self {
+            Target::Codex => Target::Agents,
+            t => t,
+        }
+    }
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -42,11 +60,14 @@ impl fmt::Display for Target {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ArtifactKind {
     Skill,
     Command,
+    Rule,
 }
 
 impl ArtifactKind {
@@ -54,6 +75,7 @@ impl ArtifactKind {
         match self {
             ArtifactKind::Skill => "skill",
             ArtifactKind::Command => "command",
+            ArtifactKind::Rule => "rule",
         }
     }
 }
@@ -100,10 +122,16 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
+    /// Git URL of the source. Exactly one of `repo` or `path` is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
+    /// Local directory (absolute, `~/...`, or relative to the config dir). Not pinned by git:
+    /// `sync` always reads its current content. Meant for personal skills kept in the config repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -114,9 +142,26 @@ pub struct SourceConfig {
     pub targets: Option<Vec<Target>>,
     #[serde(default = "default_true")]
     pub commands: bool,
+    #[serde(default = "default_true")]
+    pub rules: bool,
 }
 
+/// Lockfile "commit" for local `path` sources, which are not pinned by git.
+pub const LOCAL_COMMIT: &str = "local";
+
 impl SourceConfig {
+    pub fn is_local(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// The repo URL, or `path:<dir>` for local sources (stored in the lockfile).
+    pub fn origin(&self) -> String {
+        match &self.path {
+            Some(p) => format!("path:{p}"),
+            None => self.repo.clone(),
+        }
+    }
+
     pub fn effective_targets<'a>(&'a self, defaults: &'a Defaults) -> &'a [Target] {
         match &self.targets {
             Some(t) => t.as_slice(),
@@ -177,8 +222,13 @@ impl Config {
             if !seen.insert(src.name.clone()) {
                 bail!("Duplicate source name '{}' in librarian.toml", src.name);
             }
-            if src.repo.trim().is_empty() {
-                bail!("Source '{}' must specify a non-empty `repo`", src.name);
+            let has_repo = !src.repo.trim().is_empty();
+            let has_path = src.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+            if has_repo == has_path {
+                bail!(
+                    "Source '{}' must set exactly one of `repo` (git URL) or `path` (local directory)",
+                    src.name
+                );
             }
         }
         Ok(())
@@ -208,6 +258,11 @@ pub fn starter_toml() -> &'static str {
 [defaults]
 targets = ["claude", "cursor", "codex", "gemini"]
 
+# Personal skills, commands and rules kept next to this file (created by `librarian new`):
+# [[sources]]
+# name = "personal"
+# path = "personal"
+
 # Example: TechGuys marketplace (omit "claude" if Claude Code manages it via native plugin)
 # [[sources]]
 # name = "techguys"
@@ -228,6 +283,7 @@ pub fn normalize_repo_url(input: &str) -> String {
         || trimmed.starts_with('/')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
     {
         return trimmed.to_string();
     }

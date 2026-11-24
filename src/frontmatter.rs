@@ -1,32 +1,25 @@
-use serde::Deserialize;
+use serde_yaml::Value;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frontmatter {
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Claude Code's optional companion to `description`; both count toward its listing cap.
+    pub when_to_use: Option<String>,
     pub argument_hint: Option<String>,
     pub version: Option<String>,
+    /// Path scoping for rules (`paths` in Claude Code, `globs` in Cursor).
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ParsedMarkdown {
     pub frontmatter: Frontmatter,
     pub body: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawFrontmatter {
-    name: Option<String>,
-    description: Option<String>,
-    #[serde(rename = "argument-hint")]
-    argument_hint: Option<String>,
-    version: Option<String>,
-    metadata: Option<RawMetadata>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawMetadata {
-    version: Option<String>,
+    pub has_frontmatter: bool,
+    /// False when the frontmatter is not valid YAML and we fell back to a line parser.
+    /// The Librarian still reads it, but stricter consumers (the CLIs) may reject the file.
+    pub yaml_valid: bool,
 }
 
 pub fn parse_markdown(input: &str) -> ParsedMarkdown {
@@ -34,13 +27,20 @@ pub fn parse_markdown(input: &str) -> ParsedMarkdown {
         return ParsedMarkdown {
             frontmatter: Frontmatter::default(),
             body: input.to_string(),
+            has_frontmatter: false,
+            yaml_valid: true,
         };
     };
 
-    let frontmatter = parse_yaml_resilient(yaml_block);
+    let (frontmatter, yaml_valid) = match serde_yaml::from_str::<Value>(yaml_block) {
+        Ok(value) => (from_value(&value), true),
+        Err(_) => (parse_lines(yaml_block), false),
+    };
     ParsedMarkdown {
         frontmatter,
         body: body.to_string(),
+        has_frontmatter: true,
+        yaml_valid,
     }
 }
 
@@ -66,29 +66,50 @@ fn split_frontmatter(input: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_yaml_resilient(yaml: &str) -> Frontmatter {
-    if let Ok(raw) = serde_yaml::from_str::<RawFrontmatter>(yaml) {
-        let version = raw
-            .metadata
-            .and_then(|m| m.version)
-            .or(raw.version)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        return Frontmatter {
-            name: raw.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            description: raw
-                .description
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            argument_hint: raw
-                .argument_hint
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            version,
-        };
-    }
+fn scalar(value: Option<&Value>) -> Option<String> {
+    let s = match value? {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    if s.is_empty() { None } else { Some(s) }
+}
 
-    // Fallback for SKILL.md files with unquoted colons in description
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(s)) => split_list(s),
+        Some(Value::Sequence(seq)) => seq.iter().filter_map(|v| scalar(Some(v))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|p| p.trim().trim_matches(['"', '\'']).trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn from_value(value: &Value) -> Frontmatter {
+    let version = scalar(value.get("metadata").and_then(|m| m.get("version")))
+        .or_else(|| scalar(value.get("version")));
+    let mut paths = string_list(value.get("paths"));
+    if paths.is_empty() {
+        paths = string_list(value.get("globs"));
+    }
+    Frontmatter {
+        name: scalar(value.get("name")),
+        description: scalar(value.get("description")),
+        when_to_use: scalar(value.get("when_to_use")),
+        argument_hint: scalar(value.get("argument-hint")),
+        version,
+        paths,
+    }
+}
+
+/// Fallback for frontmatter that is not valid YAML (e.g. an unquoted colon in `description`).
+fn parse_lines(yaml: &str) -> Frontmatter {
     let mut fm = Frontmatter::default();
     let mut in_metadata = false;
     for line in yaml.lines() {
@@ -114,8 +135,10 @@ fn parse_yaml_resilient(yaml: &str) -> Frontmatter {
                 match k {
                     "name" => fm.name = Some(v),
                     "description" => fm.description = Some(v),
+                    "when_to_use" => fm.when_to_use = Some(v),
                     "argument-hint" => fm.argument_hint = Some(v),
                     "version" if fm.version.is_none() => fm.version = Some(v),
+                    "paths" | "globs" if fm.paths.is_empty() => fm.paths = split_list(&v),
                     _ => {}
                 }
             }
@@ -155,10 +178,11 @@ Body text here.
         assert_eq!(parsed.frontmatter.name.as_deref(), Some("grilling"));
         assert_eq!(parsed.frontmatter.version.as_deref(), Some("1.3.2"));
         assert_eq!(parsed.body.trim(), "Body text here.");
+        assert!(parsed.yaml_valid);
     }
 
     #[test]
-    fn falls_back_on_unquoted_colon_in_description() {
+    fn falls_back_on_unquoted_colon_in_description_and_reports_it() {
         let doc = r#"---
 name: broken-yaml
 description: Something: with an unquoted colon
@@ -171,5 +195,21 @@ Hello
         assert_eq!(parsed.frontmatter.name.as_deref(), Some("broken-yaml"));
         assert_eq!(parsed.frontmatter.version.as_deref(), Some("0.4.1"));
         assert_eq!(parsed.body.trim(), "Hello");
+        assert!(!parsed.yaml_valid);
+    }
+
+    #[test]
+    fn numeric_version_is_not_treated_as_invalid_yaml() {
+        let parsed = parse_markdown("---\nname: x\nversion: 1.0\n---\nbody\n");
+        assert!(parsed.yaml_valid);
+        assert_eq!(parsed.frontmatter.version.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn reads_paths_as_list_or_cursor_globs_string() {
+        let list = parse_markdown("---\npaths:\n  - \"src/**/*.ts\"\n  - lib/*.rs\n---\nx\n");
+        assert_eq!(list.frontmatter.paths, vec!["src/**/*.ts", "lib/*.rs"]);
+        let globs = parse_markdown("---\nglobs: \"*.tsx, *.ts\"\nalwaysApply: false\n---\nx\n");
+        assert_eq!(globs.frontmatter.paths, vec!["*.tsx", "*.ts"]);
     }
 }

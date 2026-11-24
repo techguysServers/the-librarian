@@ -1,7 +1,9 @@
 use colored::Colorize;
+use std::collections::BTreeMap;
 use comfy_table::{Cell, Color, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 
-use crate::config::ArtifactKind;
+use crate::changes::{ChangeKind, SourceChanges};
+use crate::config::{ArtifactKind, LOCAL_COMMIT};
 use crate::hash::short_hash;
 use crate::status::{CellState, StatusReport, TargetCell};
 use crate::sync::{SyncActionKind, SyncReport};
@@ -13,14 +15,19 @@ pub fn print_status(report: &StatusReport) {
         src_table
             .load_preset(UTF8_FULL_CONDENSED)
             .set_content_arrangement(ContentArrangement::Dynamic);
-        src_table.set_header(vec!["Source", "Locked", "Upstream", "Repo"]);
+        src_table.set_header(vec!["Source", "Locked", "Items", "Upstream", "Origin"]);
 
         for s in &report.sources {
-            let locked = s
-                .locked_commit
-                .as_deref()
-                .map(short_hash)
-                .unwrap_or("unlocked");
+            let locked = match s.locked_commit.as_deref() {
+                Some(LOCAL_COMMIT) => "local",
+                Some(c) => short_hash(c),
+                None => "unlocked",
+            };
+            let items = if s.locked_commit.is_some() && s.artifact_count == 0 {
+                Cell::new("0 (empty)").fg(Color::Yellow)
+            } else {
+                Cell::new(s.artifact_count)
+            };
             let upstream = if let Some(err) = &s.remote_error {
                 Cell::new(format!("err: {err}")).fg(Color::Red)
             } else if let Some(remote) = &s.remote_commit {
@@ -30,6 +37,8 @@ pub fn print_status(report: &StatusReport) {
                 } else {
                     Cell::new(format!("{} (latest)", short_hash(remote))).fg(Color::Green)
                 }
+            } else if s.local {
+                Cell::new("n/a (local)").fg(Color::DarkGrey)
             } else {
                 Cell::new("-").fg(Color::DarkGrey)
             };
@@ -37,6 +46,7 @@ pub fn print_status(report: &StatusReport) {
             src_table.add_row(vec![
                 Cell::new(&s.name),
                 Cell::new(locked),
+                items,
                 upstream,
                 Cell::new(&s.repo),
             ]);
@@ -65,10 +75,7 @@ pub fn print_status(report: &StatusReport) {
         table.set_header(header);
 
         for row in &report.rows {
-            let display_name = match row.kind {
-                ArtifactKind::Command => format!("/{}", row.name),
-                ArtifactKind::Skill => row.name.clone(),
-            };
+            let display_name = display_name(row.kind, &row.name);
             let source_label = match &row.plugin {
                 Some(p) => format!("{}:{p}", row.source),
                 None => row.source.clone(),
@@ -112,6 +119,9 @@ pub fn print_status(report: &StatusReport) {
                 if !u.commands.is_empty() {
                     counts.push(format!("{} commands", u.commands.len()));
                 }
+                if !u.rules.is_empty() {
+                    counts.push(format!("{} rules", u.rules.len()));
+                }
                 format!("{}: {}", u.target, counts.join(", "))
             })
             .collect();
@@ -137,6 +147,8 @@ fn format_cell(cell: &TargetCell) -> Cell {
         CellState::Drifted => Cell::new("drifted").fg(Color::Magenta),
         CellState::Missing => Cell::new("missing").fg(Color::Red),
         CellState::Unmanaged => Cell::new("unmanaged").fg(Color::Cyan),
+        CellState::Conflict => Cell::new("conflict").fg(Color::Red),
+        CellState::Manual => Cell::new("manual").fg(Color::DarkCyan),
         CellState::Duplicate => Cell::new("dup!").fg(Color::Red),
         CellState::Plugin => Cell::new("plugin").fg(Color::Blue),
         CellState::PluginDiff => {
@@ -156,15 +168,13 @@ pub fn print_sync_report(report: &SyncReport) {
     for w in &report.warnings {
         eprintln!("{} {}", "warn:".yellow().bold(), w);
     }
+    print_changes(&report.changes);
 
     let mut changed = 0usize;
     let mut warnings = 0usize;
 
     for a in &report.actions {
-        let item_name = match a.kind {
-            ArtifactKind::Command => format!("/{}", a.name),
-            ArtifactKind::Skill => a.name.clone(),
-        };
+        let item_name = display_name(a.kind, &a.name);
         let suffix = a
             .detail
             .as_deref()
@@ -242,5 +252,323 @@ pub fn print_sync_report(report: &SyncReport) {
     println!(
         "{}Done: {} changed, {} up-to-date, {} skipped.",
         prefix, changed, up_to_date, warnings
+    );
+}
+
+pub fn display_name(kind: ArtifactKind, name: &str) -> String {
+    match kind {
+        ArtifactKind::Command => format!("/{name}"),
+        ArtifactKind::Skill | ArtifactKind::Rule => name.to_string(),
+    }
+}
+
+/// Changelog of an update or diff: what was added, removed or changed, and the commits why.
+pub fn print_changes(changes: &[SourceChanges]) {
+    for src in changes {
+        let range = match &src.from {
+            Some(from) if from != &src.to => format!("{} -> {}", short_hash(from), short_hash(&src.to)),
+            Some(_) => "content changed".to_string(),
+            None if src.to == LOCAL_COMMIT => "new local source".to_string(),
+            None => format!("new at {}", short_hash(&src.to)),
+        };
+        println!("{} {} ({range})", "Changes in".bold(), src.source.bold());
+        if src.items.is_empty() {
+            println!("  {}", "no skill, command or rule changed".dimmed());
+        }
+        for item in &src.items {
+            let (tag, color) = match item.change {
+                ChangeKind::Added => ("+ added  ", Color::Green),
+                ChangeKind::Removed => ("- removed", Color::Red),
+                ChangeKind::Changed => ("~ changed", Color::Yellow),
+            };
+            let version = match (&item.from_version, &item.to_version) {
+                (Some(a), Some(b)) if a != b => format!(" {a} -> {b}"),
+                (None, Some(b)) => format!(" {b}"),
+                _ => String::new(),
+            };
+            let label = format!("{tag} {} {}{version}", item.kind, display_name(item.kind, &item.name));
+            let colored = match color {
+                Color::Green => label.green(),
+                Color::Red => label.red(),
+                _ => label.yellow(),
+            };
+            println!("  {colored}");
+            for c in item.commits.iter().take(5) {
+                println!("      {}", c.dimmed());
+            }
+            if item.commits.len() > 5 {
+                println!("      {}", format!("... {} more", item.commits.len() - 5).dimmed());
+            }
+            if let Some(patch) = &item.patch {
+                for line in patch.lines() {
+                    let line = if line.starts_with('+') && !line.starts_with("+++") {
+                        line.green().to_string()
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        line.red().to_string()
+                    } else {
+                        line.dimmed().to_string()
+                    };
+                    println!("      {line}");
+                }
+            }
+        }
+        println!();
+    }
+}
+
+fn fmt_num(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn short_date(d: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    d.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "-".into())
+}
+
+pub fn print_doctor(report: &crate::doctor::DoctorReport) {
+    use crate::doctor::Severity;
+    if report.findings.is_empty() {
+        println!("{} {} skills checked, nothing to report.", "ok".green().bold(), report.skills_checked);
+        return;
+    }
+    let mut last = None;
+    for f in &report.findings {
+        if last != Some(f.severity) {
+            let title = match f.severity {
+                Severity::Error => "Errors".red().bold(),
+                Severity::Warn => "Warnings".yellow().bold(),
+                Severity::Info => "Notes".blue().bold(),
+            };
+            println!("\n{title}");
+            last = Some(f.severity);
+        }
+        let target = f.target.map(|t| format!(" @{t}")).unwrap_or_default();
+        println!("  {} {}{}: {}", format!("[{}]", f.code).dimmed(), f.subject.bold(), target, f.message);
+        if let Some(h) = &f.hint {
+            println!("      {} {}", "->".dimmed(), h.dimmed());
+        }
+    }
+    println!(
+        "\n{} error(s), {} warning(s), {} note(s); {} skills checked.",
+        report.count(Severity::Error),
+        report.count(Severity::Warn),
+        report.count(Severity::Info),
+        report.skills_checked
+    );
+}
+
+pub fn print_explain(e: &crate::explain::Explanation) {
+    let version = match (&e.version, &e.commit) {
+        (Some(v), Some(c)) => format!("{v} @ {c}"),
+        (Some(v), None) => v.clone(),
+        (None, Some(c)) => c.clone(),
+        (None, None) => "unversioned".into(),
+    };
+    let origin = match &e.plugin {
+        Some(p) => format!("{}:{p}", e.source),
+        None => e.source.clone(),
+    };
+    println!("{} {}  ({origin}, {version})", e.kind, display_name(e.kind, &e.name).bold());
+    if let Some(d) = &e.description {
+        println!("  {}", d.dimmed());
+    }
+    let row = |label: &str, value: String| println!("  {:<14} {}", label.bold(), value);
+    if let Some(p) = &e.source_path {
+        row("Source", p.display().to_string());
+    }
+    if let Some(s) = &e.size {
+        row(
+            "Size",
+            format!(
+                "SKILL.md {} lines / {} words; {} files, {:.1} KB",
+                fmt_num(s.lines), fmt_num(s.words), s.files, s.kb
+            ),
+        );
+        row("Listing cost", format!("{} chars (~{} tokens) in every session of every CLI that loads it", s.listing_chars, s.est_tokens));
+    }
+    if !e.installs.is_empty() {
+        println!("  {}", "Installed".bold());
+        for i in &e.installs {
+            let cell = TargetCell { state: i.state, detail: i.detail.clone() };
+            let path = i.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+            println!("    {:<8} {:<26} {}", i.target.as_str(), format_cell(&cell).content(), path.dimmed());
+        }
+    }
+    if !e.loaded_by.is_empty() {
+        println!("  {}", "Loaded by (flow.yaml)".bold());
+        for (who, when) in &e.loaded_by {
+            println!("    {:<12} {}", who, when.as_deref().unwrap_or("always").dimmed());
+        }
+    }
+    if !e.loads.is_empty() {
+        println!("  {}", "Loads (flow.yaml)".bold());
+        for (skill, when) in &e.loads {
+            println!("    {:<30} {}", skill, when.as_deref().unwrap_or("always").dimmed());
+        }
+    }
+    if !e.references.is_empty() {
+        row("References", e.references.join(", "));
+    }
+    if !e.unknown_references.is_empty() {
+        row("Unresolved", format!("{} (not installed by any source; see `librarian doctor`)", e.unknown_references.join(", ")).red().to_string());
+    }
+    if !e.referenced_by.is_empty() {
+        row("Referenced by", e.referenced_by.join(", "));
+    }
+    let usage = if e.usage.is_empty() {
+        "not used".to_string()
+    } else {
+        e.usage
+            .iter()
+            .map(|(t, u)| format!("{t} {}x (last {})", u.count, short_date(u.last)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    row(&format!("Used ({}d)", e.usage_days), usage);
+}
+
+pub fn print_stats(r: &crate::stats::StatsReport) {
+    println!("{}", "Context: what each CLI loads before you type (skill names + descriptions)".bold());
+    let mut t = Table::new();
+    t.load_preset(UTF8_FULL_CONDENSED).set_content_arrangement(ContentArrangement::Dynamic);
+    t.set_header(vec!["CLI", "Skills", "Listing chars", "~Tokens", "Folders read"]);
+    for tool in &r.tools {
+        let roots: Vec<String> = tool.roots.iter().map(|(l, n, _)| format!("{l} ({n})")).collect();
+        let mut skills = Cell::new(tool.skills);
+        if !tool.duplicates.is_empty() {
+            skills = if tool.first_wins {
+                Cell::new(format!("{} (+{} shadowed)", tool.skills, tool.duplicates.len()))
+            } else {
+                Cell::new(format!("{} ({} twice)", tool.skills, tool.duplicates.len())).fg(Color::Yellow)
+            };
+        }
+        t.add_row(vec![
+            Cell::new(tool.tool.as_str()),
+            skills,
+            Cell::new(fmt_num(tool.listing_chars)),
+            Cell::new(fmt_num(tool.est_tokens)),
+            Cell::new(roots.join(", ")),
+        ]);
+    }
+    println!("{t}");
+
+    println!(
+        "\n{} {}",
+        format!("Usage, last {} days", r.days).bold(),
+        format!(
+            "(Claude Code: {} sessions, Codex: {} sessions; Cursor and Gemini keep no usable local logs)",
+            r.claude_sessions, r.codex_sessions
+        )
+        .dimmed()
+    );
+    let used: Vec<&crate::stats::SkillStat> = r.skills.iter().filter(|s| s.total_uses > 0).collect();
+    if used.is_empty() {
+        println!("  No skill use found in the window.");
+    } else {
+        let mut t = Table::new();
+        t.load_preset(UTF8_FULL_CONDENSED).set_content_arrangement(ContentArrangement::Dynamic);
+        t.set_header(vec!["Skill", "Claude", "Codex", "Last used", "Listing chars", "SKILL.md lines", "Source"]);
+        for s in used {
+            let n = |tool: crate::config::Target| s.uses.get(&tool).map_or(0, |u| u.count);
+            let last = s.uses.values().filter_map(|u| u.last).max();
+            let lines = if s.skill_md_lines > crate::doctor::RECOMMENDED_MAX_LINES {
+                Cell::new(fmt_num(s.skill_md_lines)).fg(Color::Yellow)
+            } else {
+                Cell::new(fmt_num(s.skill_md_lines))
+            };
+            t.add_row(vec![
+                Cell::new(&s.name),
+                Cell::new(n(crate::config::Target::Claude)),
+                Cell::new(n(crate::config::Target::Codex)),
+                Cell::new(short_date(last)),
+                Cell::new(fmt_num(s.listing_chars)),
+                lines,
+                Cell::new(&s.source),
+            ]);
+        }
+        println!("{t}");
+    }
+
+    let unused: Vec<&crate::stats::SkillStat> = r.skills.iter().filter(|s| s.total_uses == 0).collect();
+    if !unused.is_empty() {
+        let chars: usize = unused.iter().map(|s| s.listing_chars).sum();
+        println!(
+            "\n{} {}",
+            format!("Never used in {} days: {} skills", r.days, unused.len()).bold(),
+            format!(
+                "({} listing chars, ~{} tokens, in each CLI that loads them)",
+                fmt_num(chars),
+                fmt_num(crate::inventory::estimate_tokens(chars))
+            )
+            .dimmed()
+        );
+        let mut by_source: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for s in &unused {
+            by_source.entry(s.source.as_str()).or_default().push(s.name.clone());
+        }
+        for (source, names) in by_source {
+            println!("  {}: {}", source.bold(), names.join(", "));
+        }
+    }
+
+    let (removed, outside): (Vec<_>, Vec<_>) = r.used_but_missing.iter().partition(|m| m.removed_upstream);
+    if !removed.is_empty() {
+        println!("\n{}", "Used, but removed or renamed upstream (no CLI has them any more)".bold());
+        for m in removed {
+            println!(
+                "  {} {}x, last {}  {}",
+                m.name.yellow(),
+                m.uses.count,
+                short_date(m.uses.last),
+                format!("(as {})", m.invoked_as.join(", ")).dimmed()
+            );
+        }
+        println!("  {}", "`librarian diff` / `update` show the commit that removed each one.".dimmed());
+    }
+    if !outside.is_empty() {
+        let list: Vec<String> = outside.iter().map(|m| format!("{} {}x", m.invoked_as.join("/"), m.uses.count)).collect();
+        println!(
+            "\n{} {}",
+            "Also used, from outside the Librarian (built-in or claude.ai skills):".dimmed(),
+            list.join(", ").dimmed()
+        );
+    }
+
+    if !r.commands.is_empty() {
+        let used: Vec<String> = r.commands.iter().filter(|c| c.uses > 0).map(|c| format!("/{} {}x", c.name, c.uses)).collect();
+        let unused: Vec<String> = r.commands.iter().filter(|c| c.uses == 0).map(|c| format!("/{}", c.name)).collect();
+        println!("\n{}", "Slash commands (Claude Code)".bold());
+        if !used.is_empty() {
+            println!("  used: {}", used.join(", "));
+        }
+        if !unused.is_empty() {
+            println!("  {}", format!("unused: {}", unused.join(", ")).dimmed());
+        }
+    }
+
+    let mut largest: Vec<&crate::stats::SkillStat> = r.skills.iter().collect();
+    largest.sort_by_key(|s| std::cmp::Reverse(s.skill_md_lines));
+    let big: Vec<String> = largest
+        .iter()
+        .take_while(|s| s.skill_md_lines > crate::doctor::RECOMMENDED_MAX_LINES)
+        .map(|s| format!("{} ({} lines)", s.name, fmt_num(s.skill_md_lines)))
+        .collect();
+    if !big.is_empty() {
+        println!(
+            "\n{} {}",
+            "SKILL.md over 500 lines:".bold(),
+            big.join(", ")
+        );
+    }
+    println!(
+        "\n{}",
+        "Tokens are estimates (about 4 characters per token). The listing is paid in every session; a SKILL.md body only when the skill loads.\nClaude Code also lists built-in and claude.ai skills that are not on disk; `/context` in Claude Code shows its full listing.".dimmed()
     );
 }

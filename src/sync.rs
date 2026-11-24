@@ -3,17 +3,24 @@ use chrono::Utc;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::path::{Path, PathBuf};
 
-use crate::config::{ArtifactKind, Config, SourceConfig, Target};
+use crate::changes::SourceChanges;
+use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, SourceConfig, Target};
 use crate::discovery::discover_source;
 use crate::git;
-use crate::hash::{hash_bytes, hash_dir, hash_file, should_ignore_rel};
+use crate::hash::{hash_bytes, hash_path};
 use crate::lock::{LockedArtifact, LockedSource, Lockfile};
-use crate::paths::LibrarianPaths;
+use crate::paths::{LibrarianPaths, RuleDest};
+use crate::refs::RefContext;
+use crate::rules::{self, BlockRule};
 use crate::state::{InstalledRecord, MachineState};
-use crate::translate::translate_command;
+use crate::translate::{
+    RenderedFile, render_rule_file, render_skill_dir, rendered_hash, translate_command,
+};
+
+/// State-record name for the managed rules block of a target (Codex AGENTS.md, Gemini GEMINI.md).
+pub const RULES_BLOCK: &str = "@rules";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncOptions {
@@ -50,91 +57,78 @@ pub struct SyncReport {
     pub dry_run: bool,
     pub actions: Vec<SyncAction>,
     pub warnings: Vec<String>,
+    /// What `update` pulled in, per source (empty for plain `sync`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<SourceChanges>,
 }
 
 impl SyncReport {
+    pub fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            actions: Vec::new(),
+            warnings: Vec::new(),
+            changes: Vec::new(),
+        }
+    }
+
     pub fn count(&self, kind: SyncActionKind) -> usize {
         self.actions.iter().filter(|a| a.action == kind).count()
     }
 }
 
-struct DesiredItem<'a> {
-    source_name: &'a str,
-    commit: &'a str,
-    artifact: &'a LockedArtifact,
-    repo_dir: std::path::PathBuf,
+pub struct DesiredItem<'a> {
+    pub source_name: &'a str,
+    pub commit: &'a str,
+    pub artifact: &'a LockedArtifact,
+    pub src_dir: PathBuf,
 }
 
-/// Ensure every configured source is cloned and locked at either its pinned commit (`update_filter = None`)
-/// or latest upstream (for sources matching `update_filter`).
-pub fn resolve_sources(
-    paths: &LibrarianPaths,
-    config: &Config,
-    lock: &mut Lockfile,
-    update_sources: Option<&BTreeSet<String>>,
-) -> Result<Vec<String>> {
-    let mut warnings = Vec::new();
-
-    // Remove stale lock entries for sources no longer in config
-    let active_names: BTreeSet<&str> = config.sources.iter().map(|s| s.name.as_str()).collect();
-    lock.sources.retain(|k, _| active_names.contains(k.as_str()));
-
-    for source in &config.sources {
-        let repo_dir = paths.source_repo_dir(&source.name);
-        git::ensure_cloned(&source.repo, &repo_dir)
-            .with_context(|| format!("Failed to clone source '{}'", source.name))?;
-
-        let should_update = match update_sources {
-            Some(filter) => filter.is_empty() || filter.contains(&source.name),
-            None => !lock.sources.contains_key(&source.name),
-        };
-
-        let commit = if should_update {
-            git::checkout_latest(&repo_dir, source.git_ref.as_deref())
-                .with_context(|| format!("Failed to update source '{}'", source.name))?
+impl DesiredItem<'_> {
+    pub fn src_path(&self) -> PathBuf {
+        if self.artifact.rel_path == "." {
+            self.src_dir.clone()
         } else {
-            let locked = &lock.sources[&source.name];
-            git::checkout_commit(&repo_dir, &locked.commit).with_context(|| {
-                format!(
-                    "Failed to checkout pinned commit {} for '{}'",
-                    locked.commit, source.name
-                )
-            })?;
-            locked.commit.clone()
-        };
-
-        let discovered = discover_source(&repo_dir, source)?;
-        warnings.extend(discovered.warnings);
-
-        lock.sources.insert(
-            source.name.clone(),
-            LockedSource {
-                repo: source.repo.clone(),
-                commit,
-                resolved_at: Utc::now(),
-                artifacts: discovered.artifacts,
-            },
-        );
+            self.src_dir.join(&self.artifact.rel_path)
+        }
     }
-
-    Ok(warnings)
 }
 
-pub fn run_sync(
-    paths: &LibrarianPaths,
-    config: &Config,
-    lock: &Lockfile,
-    state: &mut MachineState,
-    opts: SyncOptions,
-) -> Result<SyncReport> {
-    let mut report = SyncReport {
-        dry_run: opts.dry_run,
-        actions: Vec::new(),
-        warnings: Vec::new(),
-    };
+/// A rule that goes into a target's managed block.
+#[derive(Debug, Clone)]
+pub struct BlockRuleSource {
+    pub name: String,
+    pub source: String,
+    pub source_hash: String,
+    pub path: PathBuf,
+}
 
-    // Build desired map keyed by (Target, ArtifactKind, Name) and detect collisions
-    let mut desired: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'_>> = BTreeMap::new();
+/// Everything the lockfile says should be installed, per target.
+pub struct Plan<'a> {
+    pub items: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'a>>,
+    pub blocks: BTreeMap<Target, Vec<BlockRuleSource>>,
+}
+
+impl Plan<'_> {
+    /// Hash of the rule sources that make up a target's block, if it has any.
+    pub fn block_sources_hash(&self, target: Target) -> Option<String> {
+        let rules = self.blocks.get(&target)?;
+        Some(rules::sources_hash(
+            &rules
+                .iter()
+                .map(|r| (r.name.clone(), r.source_hash.clone()))
+                .collect::<Vec<_>>(),
+        ))
+    }
+}
+
+pub fn plan_desired<'a>(
+    paths: &LibrarianPaths,
+    config: &'a Config,
+    lock: &'a Lockfile,
+) -> Result<Plan<'a>> {
+    let mut items: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'a>> = BTreeMap::new();
+    let mut blocks: BTreeMap<Target, Vec<BlockRuleSource>> = BTreeMap::new();
 
     for source in &config.sources {
         let Some(locked_source) = lock.sources.get(&source.name) else {
@@ -143,25 +137,59 @@ pub fn run_sync(
                 source.name
             );
         };
-        let repo_dir = paths.source_repo_dir(&source.name);
-        if !repo_dir.exists() {
+        let src_dir = paths.source_dir(source);
+        if !src_dir.exists() {
             bail!(
-                "Cached clone missing for '{}' at {}",
+                "Source '{}' not found at {}",
                 source.name,
-                repo_dir.display()
+                src_dir.display()
             );
         }
 
-        let targets = source.effective_targets(&config.defaults);
         for artifact in &locked_source.artifacts {
-            for &target in targets {
-                if artifact.kind == ArtifactKind::Command
-                    && paths.command_install_path(target, &artifact.name).is_none()
-                {
-                    continue;
+            for &target in source.effective_targets(&config.defaults) {
+                match artifact.kind {
+                    ArtifactKind::Command
+                        if paths.command_install_path(target, &artifact.name).is_none() =>
+                    {
+                        continue;
+                    }
+                    ArtifactKind::Rule => match paths.rule_dest(target, &artifact.name) {
+                        RuleDest::File(_) => {}
+                        RuleDest::Block(_) => {
+                            let list = blocks.entry(target).or_default();
+                            if let Some(existing) = list.iter().find(|r| r.name == artifact.name) {
+                                bail!(
+                                    "Name collision on {target} rule '{}': provided by both '{}' and '{}'.",
+                                    artifact.name,
+                                    existing.source,
+                                    source.name
+                                );
+                            }
+                            list.push(BlockRuleSource {
+                                name: artifact.name.clone(),
+                                source: source.name.clone(),
+                                source_hash: artifact.source_hash.clone(),
+                                path: src_dir.join(&artifact.rel_path),
+                            });
+                            continue;
+                        }
+                        RuleDest::Manual | RuleDest::Unsupported => continue,
+                    },
+                    _ => {}
                 }
-                let key = (target, artifact.kind, artifact.name.clone());
-                if let Some(existing) = desired.get(&key) {
+                // Skills are keyed by the folder that holds them, so `codex` and `agents` share one
+                // install in ~/.agents/skills.
+                let key_target = if artifact.kind == ArtifactKind::Skill {
+                    target.skill_home()
+                } else {
+                    target
+                };
+                let key = (key_target, artifact.kind, artifact.name.clone());
+                if let Some(existing) = items.get(&key) {
+                    if existing.source_name == source.name {
+                        continue;
+                    }
                     bail!(
                         "Name collision on {} {} '{}': provided by both '{}' and '{}'. Filter with `skills` or `targets` in librarian.toml.",
                         target,
@@ -171,356 +199,501 @@ pub fn run_sync(
                         source.name
                     );
                 }
-                desired.insert(
+                items.insert(
                     key,
                     DesiredItem {
                         source_name: &source.name,
                         commit: &locked_source.commit,
                         artifact,
-                        repo_dir: repo_dir.clone(),
+                        src_dir: src_dir.clone(),
                     },
                 );
             }
         }
     }
+    Ok(Plan { items, blocks })
+}
 
-    // 1. Install / update desired items
-    for ((target, kind, name), item) in &desired {
-        let action = sync_one(paths, *target, *kind, name, item, state, opts)?;
+/// Ensure every configured source is available and locked, either at its pinned commit
+/// (`update_sources = None`) or at the latest upstream commit (sources matching the filter; an
+/// empty filter means all). Local `path` sources are always re-read.
+pub fn resolve_sources(
+    paths: &LibrarianPaths,
+    config: &Config,
+    lock: &mut Lockfile,
+    update_sources: Option<&BTreeSet<String>>,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+
+    let active_names: BTreeSet<&str> = config.sources.iter().map(|s| s.name.as_str()).collect();
+    lock.sources.retain(|k, _| active_names.contains(k.as_str()));
+
+    for source in &config.sources {
+        let src_dir = paths.source_dir(source);
+        let commit = if source.is_local() {
+            if !src_dir.is_dir() {
+                bail!(
+                    "Local source '{}' not found at {}",
+                    source.name,
+                    src_dir.display()
+                );
+            }
+            LOCAL_COMMIT.to_string()
+        } else {
+            resolve_git_commit(source, &src_dir, lock, update_sources)?
+        };
+
+        let discovered = discover_source(&src_dir, source)?;
+        warnings.extend(discovered.warnings);
+
+        let origin = source.origin();
+        // Keep the timestamp when nothing changed, so a no-op sync leaves librarian.lock
+        // byte-identical (it is committed and shared between machines).
+        let resolved_at = match lock.sources.get(&source.name) {
+            Some(prev)
+                if prev.commit == commit
+                    && prev.repo == origin
+                    && prev.artifacts == discovered.artifacts =>
+            {
+                prev.resolved_at
+            }
+            _ => Utc::now(),
+        };
+
+        lock.sources.insert(
+            source.name.clone(),
+            LockedSource {
+                repo: origin,
+                commit,
+                resolved_at,
+                artifacts: discovered.artifacts,
+            },
+        );
+    }
+
+    Ok(warnings)
+}
+
+fn resolve_git_commit(
+    source: &SourceConfig,
+    repo_dir: &Path,
+    lock: &Lockfile,
+    update_sources: Option<&BTreeSet<String>>,
+) -> Result<String> {
+    git::ensure_cloned(&source.repo, repo_dir)
+        .with_context(|| format!("Failed to clone source '{}'", source.name))?;
+
+    let should_update = match update_sources {
+        Some(filter) => filter.is_empty() || filter.contains(&source.name),
+        None => !lock.sources.contains_key(&source.name),
+    };
+
+    if should_update {
+        return git::checkout_latest(repo_dir, source.git_ref.as_deref())
+            .with_context(|| format!("Failed to update source '{}'", source.name));
+    }
+    let locked = &lock.sources[&source.name];
+    git::checkout_commit(repo_dir, &locked.commit).with_context(|| {
+        format!(
+            "Failed to checkout pinned commit {} for '{}'",
+            locked.commit, source.name
+        )
+    })?;
+    Ok(locked.commit.clone())
+}
+
+pub fn run_sync(
+    paths: &LibrarianPaths,
+    config: &Config,
+    lock: &Lockfile,
+    state: &mut MachineState,
+    opts: SyncOptions,
+) -> Result<SyncReport> {
+    let ctx = RefContext::from_lock(lock);
+    let plan = plan_desired(paths, config, lock)?;
+    let mut report = SyncReport::new(opts.dry_run);
+
+    for ((target, kind, name), item) in &plan.items {
+        let action = sync_one(paths, *target, *kind, name, item, &ctx, state, opts)?;
         report.actions.push(action);
     }
-
-    // 2. Prune Librarian-owned items no longer in desired set
-    let existing_keys: Vec<(Target, ArtifactKind, String, String, String)> = state
-        .installed
-        .values()
-        .filter(|rec| !desired.contains_key(&(rec.target, rec.kind, rec.name.clone())))
-        .map(|rec| {
-            (
-                rec.target,
-                rec.kind,
-                rec.name.clone(),
-                rec.source.clone(),
-                rec.installed_hash.clone(),
-            )
-        })
-        .collect();
-
-    for (target, kind, name, source_name, expected_hash) in existing_keys {
-        let dest = match kind {
-            ArtifactKind::Skill => Some(paths.skill_install_path(target, &name)),
-            ArtifactKind::Command => paths.command_install_path(target, &name),
-        };
-        let Some(dest_path) = dest else {
-            if !opts.dry_run {
-                state.remove(target, kind, &name);
-            }
-            continue;
-        };
-
-        if !dest_path.exists() {
-            if !opts.dry_run {
-                state.remove(target, kind, &name);
-            }
-            continue;
-        }
-
-        let disk_hash = hash_installed(kind, &dest_path)?;
-        if disk_hash != expected_hash && !opts.force {
-            report.actions.push(SyncAction {
-                action: SyncActionKind::SkippedPruneDrifted,
-                target,
-                kind,
-                name,
-                source: source_name,
-                detail: Some("locally edited; pass --force to remove".to_string()),
-            });
-            continue;
-        }
-
-        if !opts.dry_run {
-            remove_path(&dest_path)?;
-            state.remove(target, kind, &name);
-        }
-        report.actions.push(SyncAction {
-            action: SyncActionKind::Pruned,
-            target,
-            kind,
-            name,
-            source: source_name,
-            detail: None,
-        });
-    }
+    sync_rule_blocks(paths, &plan, &ctx, state, opts, &mut report)?;
+    prune(paths, &plan, state, opts, &mut report)?;
 
     Ok(report)
 }
 
+enum Payload {
+    Dir(Vec<RenderedFile>),
+    File(String),
+}
+
+impl Payload {
+    fn hash(&self) -> String {
+        match self {
+            Payload::Dir(files) => rendered_hash(files),
+            Payload::File(text) => hash_bytes(text.as_bytes()),
+        }
+    }
+
+    fn write(&self, dest: &Path) -> Result<()> {
+        match self {
+            Payload::Dir(files) => write_dir_clean(files, dest),
+            Payload::File(text) => write_file_clean(dest, text.as_bytes()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    UpToDate,
+    SkipDrifted,
+    SkipUnmanaged,
+    Adopt,
+    Write(SyncActionKind, Option<&'static str>),
+}
+
+/// The one install decision shared by skills, commands, file rules and rule blocks.
+///
+/// * `disk`: hash of what is installed now (None when nothing is there)
+/// * `expected`: hash of what we would install
+/// * `raw_hash`: hash of the untranslated source, so an exact copy made by hand is adopted
+fn decide(
+    disk: Option<&str>,
+    rec: Option<&InstalledRecord>,
+    expected: &str,
+    source_hash: &str,
+    raw_hash: Option<&str>,
+    force: bool,
+) -> Decision {
+    let Some(disk) = disk else {
+        return Decision::Write(SyncActionKind::Installed, None);
+    };
+    match rec {
+        Some(rec) => {
+            if disk == expected {
+                if rec.installed_hash == expected && rec.source_hash == source_hash {
+                    Decision::UpToDate
+                } else {
+                    Decision::Adopt
+                }
+            } else if disk != rec.installed_hash && !force {
+                Decision::SkipDrifted
+            } else {
+                Decision::Write(SyncActionKind::Updated, None)
+            }
+        }
+        None => {
+            if disk == expected {
+                Decision::Adopt
+            } else if raw_hash == Some(disk) {
+                Decision::Write(
+                    SyncActionKind::Updated,
+                    Some("adopted identical copy and translated its references"),
+                )
+            } else if !force {
+                Decision::SkipUnmanaged
+            } else {
+                Decision::Write(SyncActionKind::Updated, Some("overwrote unmanaged with --force"))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_one(
     paths: &LibrarianPaths,
     target: Target,
     kind: ArtifactKind,
     name: &str,
     item: &DesiredItem<'_>,
+    ctx: &RefContext,
     state: &mut MachineState,
     opts: SyncOptions,
 ) -> Result<SyncAction> {
-    let src_path = if item.artifact.rel_path == "." {
-        item.repo_dir.clone()
-    } else {
-        item.repo_dir.join(&item.artifact.rel_path)
+    let src = item.src_path();
+    let read = |p: &Path| {
+        fs::read_to_string(p).with_context(|| format!("Failed to read {}", p.display()))
+    };
+    let (dest, payload, raw_hash) = match kind {
+        ArtifactKind::Skill => (
+            paths.skill_install_path(target, name),
+            Payload::Dir(render_skill_dir(&src, ctx)?),
+            Some(item.artifact.source_hash.as_str()),
+        ),
+        ArtifactKind::Command => (
+            paths
+                .command_install_path(target, name)
+                .with_context(|| format!("Target {target} does not support commands"))?,
+            Payload::File(translate_command(&read(&src)?, ctx, target)?),
+            None,
+        ),
+        ArtifactKind::Rule => (
+            paths
+                .artifact_path(target, kind, name)
+                .with_context(|| format!("Target {target} does not install rules as files"))?,
+            Payload::File(render_rule_file(&read(&src)?, ctx)),
+            None,
+        ),
     };
 
-    match kind {
-        ArtifactKind::Skill => {
-            let dest_path = paths.skill_install_path(target, name);
-            let expected_hash = item.artifact.source_hash.clone();
-            let existing_rec = state.get(target, kind, name).cloned();
+    let expected = payload.hash();
+    let disk = installed_hash(&dest);
+    let rec = state.get(target, kind, name).cloned();
+    let decision = decide(
+        disk.as_deref(),
+        rec.as_ref(),
+        &expected,
+        &item.artifact.source_hash,
+        raw_hash,
+        opts.force,
+    );
 
-            if dest_path.exists() {
-                let disk_hash = hash_dir(&dest_path)?;
-                match existing_rec {
-                    Some(rec) => {
-                        if disk_hash != rec.installed_hash && !opts.force {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::SkippedDrifted,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some("locally modified; pass --force to overwrite".into()),
-                            });
-                        }
-                        if disk_hash == expected_hash && rec.source_hash == expected_hash {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::UpToDate,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: None,
-                            });
-                        }
-                        if !opts.dry_run {
-                            copy_dir_clean(&src_path, &dest_path)?;
-                            state.upsert(make_record(
-                                target,
-                                kind,
-                                name,
-                                item,
-                                expected_hash,
-                            ));
-                        }
-                        Ok(SyncAction {
-                            action: SyncActionKind::Updated,
-                            target,
-                            kind,
-                            name: name.to_string(),
-                            source: item.source_name.to_string(),
-                            detail: None,
-                        })
-                    }
-                    None => {
-                        if disk_hash == expected_hash {
-                            if !opts.dry_run {
-                                state.upsert(make_record(
-                                    target,
-                                    kind,
-                                    name,
-                                    item,
-                                    expected_hash,
-                                ));
-                            }
-                            return Ok(SyncAction {
-                                action: SyncActionKind::Adopted,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some("identical content adopted".into()),
-                            });
-                        }
-                        if !opts.force {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::SkippedUnmanaged,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some(
-                                    "unmanaged files differ; pass --force to overwrite".into(),
-                                ),
-                            });
-                        }
-                        if !opts.dry_run {
-                            copy_dir_clean(&src_path, &dest_path)?;
-                            state.upsert(make_record(
-                                target,
-                                kind,
-                                name,
-                                item,
-                                expected_hash,
-                            ));
-                        }
-                        Ok(SyncAction {
-                            action: SyncActionKind::Updated,
-                            target,
-                            kind,
-                            name: name.to_string(),
-                            source: item.source_name.to_string(),
-                            detail: Some("overwrote unmanaged with --force".into()),
-                        })
-                    }
-                }
-            } else {
-                if !opts.dry_run {
-                    copy_dir_clean(&src_path, &dest_path)?;
-                    state.upsert(make_record(target, kind, name, item, expected_hash));
-                }
-                Ok(SyncAction {
-                    action: SyncActionKind::Installed,
-                    target,
-                    kind,
-                    name: name.to_string(),
-                    source: item.source_name.to_string(),
-                    detail: None,
-                })
-            }
+    let (action, detail, write, record) = match decision {
+        Decision::UpToDate => (SyncActionKind::UpToDate, None, false, false),
+        Decision::SkipDrifted => (
+            SyncActionKind::SkippedDrifted,
+            Some("locally modified; pass --force to overwrite"),
+            false,
+            false,
+        ),
+        Decision::SkipUnmanaged => (
+            SyncActionKind::SkippedUnmanaged,
+            Some("an unmanaged copy differs; `librarian adopt` keeps yours, --force overwrites it"),
+            false,
+            false,
+        ),
+        Decision::Adopt => (
+            SyncActionKind::Adopted,
+            Some("identical content adopted"),
+            false,
+            true,
+        ),
+        Decision::Write(kind, detail) => (kind, detail, true, true),
+    };
+
+    if !opts.dry_run {
+        if write {
+            payload.write(&dest)?;
         }
-        ArtifactKind::Command => {
-            let dest_path = paths
-                .command_install_path(target, name)
-                .with_context(|| format!("Target {target} does not support commands"))?;
-            let raw_md = fs::read_to_string(&src_path)
-                .with_context(|| format!("Failed to read command {}", src_path.display()))?;
-            let rendered = translate_command(&raw_md, item.artifact.plugin.as_deref(), target)?;
-            let expected_hash = hash_bytes(rendered.as_bytes());
-            let existing_rec = state.get(target, kind, name).cloned();
-
-            if dest_path.exists() {
-                let disk_hash = hash_file(&dest_path)?;
-                match existing_rec {
-                    Some(rec) => {
-                        if disk_hash != rec.installed_hash && !opts.force {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::SkippedDrifted,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some("locally modified; pass --force to overwrite".into()),
-                            });
-                        }
-                        if disk_hash == expected_hash && rec.source_hash == item.artifact.source_hash
-                        {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::UpToDate,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: None,
-                            });
-                        }
-                        if !opts.dry_run {
-                            write_file_clean(&dest_path, rendered.as_bytes())?;
-                            state.upsert(make_record(target, kind, name, item, expected_hash));
-                        }
-                        Ok(SyncAction {
-                            action: SyncActionKind::Updated,
-                            target,
-                            kind,
-                            name: name.to_string(),
-                            source: item.source_name.to_string(),
-                            detail: None,
-                        })
-                    }
-                    None => {
-                        if disk_hash == expected_hash {
-                            if !opts.dry_run {
-                                state.upsert(make_record(target, kind, name, item, expected_hash));
-                            }
-                            return Ok(SyncAction {
-                                action: SyncActionKind::Adopted,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some("identical content adopted".into()),
-                            });
-                        }
-                        if !opts.force {
-                            return Ok(SyncAction {
-                                action: SyncActionKind::SkippedUnmanaged,
-                                target,
-                                kind,
-                                name: name.to_string(),
-                                source: item.source_name.to_string(),
-                                detail: Some(
-                                    "unmanaged file differs; pass --force to overwrite".into(),
-                                ),
-                            });
-                        }
-                        if !opts.dry_run {
-                            write_file_clean(&dest_path, rendered.as_bytes())?;
-                            state.upsert(make_record(target, kind, name, item, expected_hash));
-                        }
-                        Ok(SyncAction {
-                            action: SyncActionKind::Updated,
-                            target,
-                            kind,
-                            name: name.to_string(),
-                            source: item.source_name.to_string(),
-                            detail: Some("overwrote unmanaged with --force".into()),
-                        })
-                    }
-                }
-            } else {
-                if !opts.dry_run {
-                    write_file_clean(&dest_path, rendered.as_bytes())?;
-                    state.upsert(make_record(target, kind, name, item, expected_hash));
-                }
-                Ok(SyncAction {
-                    action: SyncActionKind::Installed,
-                    target,
-                    kind,
-                    name: name.to_string(),
-                    source: item.source_name.to_string(),
-                    detail: None,
-                })
-            }
+        if record {
+            state.upsert(InstalledRecord {
+                target,
+                kind,
+                name: name.to_string(),
+                source: item.source_name.to_string(),
+                plugin: item.artifact.plugin.clone(),
+                commit: item.commit.to_string(),
+                version: item.artifact.version.clone(),
+                source_hash: item.artifact.source_hash.clone(),
+                installed_hash: expected,
+                synced_at: Utc::now(),
+            });
         }
     }
-}
 
-fn make_record(
-    target: Target,
-    kind: ArtifactKind,
-    name: &str,
-    item: &DesiredItem<'_>,
-    installed_hash: String,
-) -> InstalledRecord {
-    InstalledRecord {
+    Ok(SyncAction {
+        action,
         target,
         kind,
         name: name.to_string(),
         source: item.source_name.to_string(),
-        plugin: item.artifact.plugin.clone(),
-        commit: item.commit.to_string(),
-        version: item.artifact.version.clone(),
-        source_hash: item.artifact.source_hash.clone(),
-        installed_hash,
-        synced_at: Utc::now(),
-    }
+        detail: detail.map(str::to_string),
+    })
 }
 
-fn hash_installed(kind: ArtifactKind, path: &Path) -> Result<String> {
-    match kind {
-        ArtifactKind::Skill => hash_dir(path),
-        ArtifactKind::Command => hash_file(path),
-    }
+/// Hash of whatever is installed at `dest`, or None when nothing is there.
+fn installed_hash(dest: &Path) -> Option<String> {
+    fs::symlink_metadata(dest).ok()?;
+    Some(hash_path(dest).unwrap_or_else(|_| "unreadable".to_string()))
 }
 
-fn remove_path(path: &Path) -> Result<()> {
+fn sync_rule_blocks(
+    paths: &LibrarianPaths,
+    plan: &Plan<'_>,
+    ctx: &RefContext,
+    state: &mut MachineState,
+    opts: SyncOptions,
+    report: &mut SyncReport,
+) -> Result<()> {
+    for target in Target::ALL {
+        let RuleDest::Block(file) = paths.rule_dest(target, "") else {
+            continue;
+        };
+        let desired = plan.blocks.get(&target).map(Vec::as_slice).unwrap_or(&[]);
+        let rec = state.get(target, ArtifactKind::Rule, RULES_BLOCK).cloned();
+        let text = fs::read_to_string(&file).ok();
+        let disk_hash = text
+            .as_deref()
+            .and_then(rules::extract_block)
+            .map(|b| hash_bytes(b.as_bytes()));
+        let file_label = file.display().to_string();
+        let mut push = |action: SyncActionKind, source: String, detail: Option<String>| {
+            report.actions.push(SyncAction {
+                action,
+                target,
+                kind: ArtifactKind::Rule,
+                name: "block".to_string(),
+                source,
+                detail,
+            });
+        };
+
+        if desired.is_empty() {
+            let Some(rec) = rec else { continue };
+            match (&text, disk_hash) {
+                (Some(text), Some(hash)) => {
+                    if hash != rec.installed_hash && !opts.force {
+                        push(
+                            SyncActionKind::SkippedPruneDrifted,
+                            rec.source.clone(),
+                            Some(format!("block in {file_label} edited locally; pass --force to remove")),
+                        );
+                        continue;
+                    }
+                    if !opts.dry_run {
+                        let rest = rules::remove_block(text);
+                        if rest.trim().is_empty() {
+                            fs::remove_file(&file)?;
+                        } else {
+                            fs::write(&file, rest)?;
+                        }
+                        state.remove(target, ArtifactKind::Rule, RULES_BLOCK);
+                    }
+                    push(SyncActionKind::Pruned, rec.source.clone(), Some(file_label.clone()));
+                }
+                _ => {
+                    if !opts.dry_run {
+                        state.remove(target, ArtifactKind::Rule, RULES_BLOCK);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut raws = Vec::with_capacity(desired.len());
+        for rule in desired {
+            let raw = fs::read_to_string(&rule.path)
+                .with_context(|| format!("Failed to read rule {}", rule.path.display()))?;
+            raws.push((rule.name.as_str(), raw));
+        }
+        let block_rules: Vec<BlockRule<'_>> = raws
+            .iter()
+            .map(|(name, raw)| BlockRule { name, raw })
+            .collect();
+        let block = rules::render_block(&block_rules, ctx);
+        let expected = hash_bytes(block.as_bytes());
+        let sources_hash = plan.block_sources_hash(target).unwrap_or_default();
+        let source_names: BTreeSet<&str> = desired.iter().map(|r| r.source.as_str()).collect();
+        let source_label = source_names.into_iter().collect::<Vec<_>>().join(",");
+
+        let decision = decide(
+            disk_hash.as_deref(),
+            rec.as_ref(),
+            &expected,
+            &sources_hash,
+            None,
+            opts.force,
+        );
+        let detail = format!("{} rule(s) in {file_label}", desired.len());
+        let (action, write, record) = match decision {
+            Decision::UpToDate => (SyncActionKind::UpToDate, false, false),
+            Decision::SkipDrifted => (SyncActionKind::SkippedDrifted, false, false),
+            Decision::SkipUnmanaged => (SyncActionKind::SkippedUnmanaged, false, false),
+            Decision::Adopt => (SyncActionKind::Adopted, false, true),
+            Decision::Write(kind, _) => (kind, true, true),
+        };
+        if !opts.dry_run {
+            if write {
+                if let Some(parent) = file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&file, rules::upsert_block(text.as_deref(), &block))
+                    .with_context(|| format!("Failed to write {file_label}"))?;
+            }
+            if record {
+                state.upsert(InstalledRecord {
+                    target,
+                    kind: ArtifactKind::Rule,
+                    name: RULES_BLOCK.to_string(),
+                    source: source_label.clone(),
+                    plugin: None,
+                    commit: String::new(),
+                    version: None,
+                    source_hash: sources_hash,
+                    installed_hash: expected,
+                    synced_at: Utc::now(),
+                });
+            }
+        }
+        let detail = match action {
+            SyncActionKind::SkippedDrifted => {
+                format!("{detail}: block edited locally; pass --force to overwrite")
+            }
+            SyncActionKind::SkippedUnmanaged => {
+                format!("{detail}: an unrecorded block differs; pass --force to overwrite")
+            }
+            _ => detail,
+        };
+        push(action, source_label, Some(detail));
+    }
+    Ok(())
+}
+
+fn prune(
+    paths: &LibrarianPaths,
+    plan: &Plan<'_>,
+    state: &mut MachineState,
+    opts: SyncOptions,
+    report: &mut SyncReport,
+) -> Result<()> {
+    let stale: Vec<InstalledRecord> = state
+        .installed
+        .values()
+        .filter(|r| {
+            r.name != RULES_BLOCK && !plan.items.contains_key(&(r.target, r.kind, r.name.clone()))
+        })
+        .cloned()
+        .collect();
+
+    for rec in stale {
+        let dest = paths.record_path(rec.target, rec.kind, &rec.name);
+        let Some(dest) = dest.filter(|d| fs::symlink_metadata(d).is_ok()) else {
+            if !opts.dry_run {
+                state.remove(rec.target, rec.kind, &rec.name);
+            }
+            continue;
+        };
+
+        if installed_hash(&dest).as_deref() != Some(rec.installed_hash.as_str()) && !opts.force {
+            report.actions.push(SyncAction {
+                action: SyncActionKind::SkippedPruneDrifted,
+                target: rec.target,
+                kind: rec.kind,
+                name: rec.name,
+                source: rec.source,
+                detail: Some("locally edited; pass --force to remove".to_string()),
+            });
+            continue;
+        }
+
+        if !opts.dry_run {
+            remove_path(&dest)?;
+            state.remove(rec.target, rec.kind, &rec.name);
+        }
+        report.actions.push(SyncAction {
+            action: SyncActionKind::Pruned,
+            target: rec.target,
+            kind: rec.kind,
+            name: rec.name,
+            source: rec.source,
+            detail: None,
+        });
+    }
+    Ok(())
+}
+
+pub fn remove_path(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
         fs::remove_dir_all(path)?;
@@ -534,14 +707,15 @@ fn write_file_clean(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    if dest.exists() || fs::symlink_metadata(dest).is_ok() {
+    if fs::symlink_metadata(dest).is_ok() {
         remove_path(dest)?;
     }
     fs::write(dest, bytes).with_context(|| format!("Failed to write {}", dest.display()))?;
     Ok(())
 }
 
-fn copy_dir_clean(src: &Path, dest: &Path) -> Result<()> {
+/// Write a rendered skill into a staging dir next to `dest`, then swap it in.
+fn write_dir_clean(files: &[RenderedFile], dest: &Path) -> Result<()> {
     let parent = dest
         .parent()
         .with_context(|| format!("No parent dir for {}", dest.display()))?;
@@ -557,40 +731,42 @@ fn copy_dir_clean(src: &Path, dest: &Path) -> Result<()> {
     }
     fs::create_dir_all(&staging)?;
 
-    let copy_result: Result<()> = (|| {
-        for entry in WalkDir::new(src).follow_links(false) {
-            let entry = entry?;
-            let path = entry.path();
-            if path == src {
-                continue;
+    let result: Result<()> = (|| {
+        for file in files {
+            let out = staging.join(&file.rel);
+            if let Some(p) = out.parent() {
+                fs::create_dir_all(p)?;
             }
-            let rel = path.strip_prefix(src)?;
-            if should_ignore_rel(rel) {
-                continue;
-            }
-            let out_path = staging.join(rel);
-            if entry.file_type().is_dir() {
-                fs::create_dir_all(&out_path)?;
-            } else if entry.file_type().is_file() {
-                if let Some(p) = out_path.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                fs::copy(path, &out_path)?;
-            }
+            fs::write(&out, &file.bytes)?;
+            set_mode(&out, file.mode)?;
         }
         Ok(())
     })();
-
-    if let Err(err) = copy_result {
+    if let Err(err) = result {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
 
-    if dest.exists() || fs::symlink_metadata(dest).is_ok() {
+    if fs::symlink_metadata(dest).is_ok() {
         remove_path(dest)?;
     }
-    fs::rename(&staging, dest)
-        .with_context(|| format!("Failed to install {} -> {}", staging.display(), dest.display()))?;
+    fs::rename(&staging, dest).with_context(|| {
+        format!("Failed to install {} -> {}", staging.display(), dest.display())
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
@@ -610,4 +786,46 @@ pub fn add_source_to_config(config: &mut Config, source: SourceConfig) -> Result
     }
     config.sources.push(source);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(installed: &str, source: &str) -> InstalledRecord {
+        InstalledRecord {
+            target: Target::Cursor,
+            kind: ArtifactKind::Skill,
+            name: "x".into(),
+            source: "s".into(),
+            plugin: None,
+            commit: "c".into(),
+            version: None,
+            source_hash: source.into(),
+            installed_hash: installed.into(),
+            synced_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn decide_covers_install_states() {
+        use Decision::*;
+        assert_eq!(
+            decide(None, None, "e", "s", None, false),
+            Write(SyncActionKind::Installed, None)
+        );
+        // Managed and current
+        assert_eq!(decide(Some("e"), Some(&rec("e", "s")), "e", "s", None, false), UpToDate);
+        // Managed, untouched, new expected content (upstream change or new translation)
+        assert_eq!(
+            decide(Some("old"), Some(&rec("old", "s")), "e", "s", None, false),
+            Write(SyncActionKind::Updated, None)
+        );
+        // Edited locally
+        assert_eq!(decide(Some("mine"), Some(&rec("old", "s")), "e", "s", None, false), SkipDrifted);
+        // Unmanaged identical, unmanaged raw copy, unmanaged different
+        assert_eq!(decide(Some("e"), None, "e", "s", None, false), Adopt);
+        assert!(matches!(decide(Some("raw"), None, "e", "s", Some("raw"), false), Write(SyncActionKind::Updated, Some(_))));
+        assert_eq!(decide(Some("other"), None, "e", "s", Some("raw"), false), SkipUnmanaged);
+    }
 }

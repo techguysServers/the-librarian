@@ -2,7 +2,21 @@ use anyhow::{Context, Result};
 use std::env;
 use std::path::{Path, PathBuf};
 
-use crate::config::Target;
+use crate::config::{SourceConfig, Target};
+
+/// Where a rule is installed for a target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleDest {
+    /// One file per rule (Claude Code: `~/.claude/rules/<name>.md`).
+    File(PathBuf),
+    /// A managed block inside a shared instructions file (Codex `AGENTS.md`, Gemini `GEMINI.md`).
+    Block(PathBuf),
+    /// No documented file the tool loads globally; paste `librarian rules --target <t>` output
+    /// into the tool's settings (Cursor: Settings > Rules > User Rules).
+    Manual,
+    /// The target has no notion of rules (`agents`).
+    Unsupported,
+}
 
 #[derive(Debug, Clone)]
 pub struct LibrarianPaths {
@@ -54,6 +68,28 @@ impl LibrarianPaths {
         self.sources_dir().join(source_name)
     }
 
+    /// Directory the Librarian reads a source from: the git cache for `repo` sources, or the
+    /// configured directory for local `path` sources.
+    pub fn source_dir(&self, source: &SourceConfig) -> PathBuf {
+        match &source.path {
+            Some(p) => self.resolve_user_path(p),
+            None => self.source_repo_dir(&source.name),
+        }
+    }
+
+    /// Expand `~/` and resolve relative paths against the config dir.
+    pub fn resolve_user_path(&self, raw: &str) -> PathBuf {
+        let raw = raw.trim();
+        if raw == "~" {
+            return self.home_dir.clone();
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return self.home_dir.join(rest);
+        }
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { self.config_dir.join(p) }
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
@@ -69,7 +105,7 @@ impl LibrarianPaths {
         match target {
             Target::Claude => self.home_dir.join(".claude").join("skills"),
             Target::Cursor => self.home_dir.join(".cursor").join("skills"),
-            Target::Codex => self.home_dir.join(".codex").join("skills"),
+            Target::Codex => self.home_dir.join(".agents").join("skills"),
             Target::Gemini => self.home_dir.join(".gemini").join("skills"),
             Target::Agents => self.home_dir.join(".agents").join("skills"),
         }
@@ -82,6 +118,75 @@ impl LibrarianPaths {
             Target::Codex => Some(self.home_dir.join(".codex").join("prompts")),
             Target::Gemini => Some(self.home_dir.join(".gemini").join("commands")),
             Target::Agents => None,
+        }
+    }
+
+    /// Where earlier versions installed this target's skills (Codex: `~/.codex/skills`).
+    pub fn legacy_skills_dir(&self, target: Target) -> Option<PathBuf> {
+        match target {
+            Target::Codex => Some(self.home_dir.join(".codex").join("skills")),
+            _ => None,
+        }
+    }
+
+    /// Every folder that may hold this target's skills: current first, then legacy.
+    pub fn skill_dirs(&self, target: Target) -> Vec<PathBuf> {
+        let mut dirs = vec![self.target_skills_dir(target)];
+        dirs.extend(self.legacy_skills_dir(target));
+        dirs
+    }
+
+    /// Path of an install recorded in state.json. Skill records under a target that no longer
+    /// owns its skill folder (`codex`, from before skills moved to `~/.agents/skills`) point at
+    /// the legacy folder they were installed in.
+    pub fn record_path(
+        &self,
+        target: Target,
+        kind: crate::config::ArtifactKind,
+        name: &str,
+    ) -> Option<PathBuf> {
+        if kind == crate::config::ArtifactKind::Skill && target.skill_home() != target {
+            return self.legacy_skills_dir(target).map(|d| d.join(name));
+        }
+        self.artifact_path(target, kind, name)
+    }
+
+    /// Per-file rules directory, for targets that load one.
+    pub fn target_rules_dir(&self, target: Target) -> Option<PathBuf> {
+        match target {
+            Target::Claude => Some(self.home_dir.join(".claude").join("rules")),
+            _ => None,
+        }
+    }
+
+    pub fn rule_dest(&self, target: Target, name: &str) -> RuleDest {
+        match target {
+            Target::Claude => RuleDest::File(
+                self.home_dir.join(".claude").join("rules").join(format!("{name}.md")),
+            ),
+            Target::Codex => RuleDest::Block(self.home_dir.join(".codex").join("AGENTS.md")),
+            Target::Gemini => RuleDest::Block(self.home_dir.join(".gemini").join("GEMINI.md")),
+            Target::Cursor => RuleDest::Manual,
+            Target::Agents => RuleDest::Unsupported,
+        }
+    }
+
+    /// Installed path of a skill, command or file rule (None for block/manual rules and for
+    /// commands on targets without a commands folder).
+    pub fn artifact_path(
+        &self,
+        target: Target,
+        kind: crate::config::ArtifactKind,
+        name: &str,
+    ) -> Option<PathBuf> {
+        use crate::config::ArtifactKind;
+        match kind {
+            ArtifactKind::Skill => Some(self.skill_install_path(target, name)),
+            ArtifactKind::Command => self.command_install_path(target, name),
+            ArtifactKind::Rule => match self.rule_dest(target, name) {
+                RuleDest::File(p) => Some(p),
+                _ => None,
+            },
         }
     }
 

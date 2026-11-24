@@ -16,6 +16,33 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hash_bytes(&bytes))
 }
 
+/// Hash a set of `(relative path, content)` entries. `hash_dir` uses the same scheme, so a
+/// rendered (in-memory) skill hashes identically to the same files on disk.
+pub fn hash_entries<'a, I>(entries: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
+    let mut sorted: Vec<(&str, &[u8])> = entries.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in sorted {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(bytes);
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Hash a file or a directory, whichever is at `path`.
+pub fn hash_path(path: &Path) -> Result<String> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        hash_dir(path)
+    } else {
+        hash_file(path)
+    }
+}
+
 pub fn hash_dir(root: &Path) -> Result<String> {
     let mut files = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
@@ -35,18 +62,15 @@ pub fn hash_dir(root: &Path) -> Result<String> {
             files.push((rel_str, path.to_path_buf()));
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut hasher = Sha256::new();
+    let mut contents = Vec::with_capacity(files.len());
     for (rel_str, full_path) in files {
-        hasher.update(rel_str.as_bytes());
-        hasher.update([0u8]);
         let bytes = fs::read(&full_path)
             .with_context(|| format!("Failed to read {}", full_path.display()))?;
-        hasher.update(&bytes);
-        hasher.update([0u8]);
+        contents.push((rel_str, bytes));
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hash_entries(
+        contents.iter().map(|(r, b)| (r.as_str(), b.as_slice())),
+    ))
 }
 
 pub fn should_ignore_rel(rel: &Path) -> bool {

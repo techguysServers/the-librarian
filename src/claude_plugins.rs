@@ -15,10 +15,18 @@ pub struct ClaudePluginArtifact {
     pub content_hash: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct InstalledPlugin {
+    pub id: String,
+    pub install_path: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub struct ClaudePluginIndex {
     /// Keyed by (kind, name)
     pub artifacts: BTreeMap<(ArtifactKind, String), ClaudePluginArtifact>,
+    /// Every enabled plugin install, in `installed_plugins.json` order.
+    pub plugins: Vec<InstalledPlugin>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +62,10 @@ impl ClaudePluginIndex {
             if !install_path.is_dir() {
                 continue;
             }
+            index.plugins.push(InstalledPlugin {
+                id: plugin_id.clone(),
+                install_path: install_path.clone(),
+            });
             let commit = entry
                 .git_commit_sha
                 .clone()

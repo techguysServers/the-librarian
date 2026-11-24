@@ -1,0 +1,452 @@
+//! `librarian doctor`: health checks for everything the CLIs load.
+//!
+//! Limits and where they come from:
+//! * name 1-64 chars, lowercase/digits/hyphens, equal to the folder; description 1-1024 chars:
+//!   Agent Skills spec, https://agentskills.io/specification
+//! * SKILL.md body under 500 lines, details in files read on demand: Anthropic's skill authoring
+//!   best practices, https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices
+//! * description + when_to_use capped at 1,536 chars in Claude Code's listing, and the listing
+//!   gets 1% of the context window by default: https://code.claude.com/docs/en/skills
+
+use anyhow::Result;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use walkdir::WalkDir;
+
+use crate::claude_plugins::ClaudePluginIndex;
+use crate::config::{ArtifactKind, Config, Target};
+use crate::inventory::{SkillInfo, estimate_tokens};
+use crate::lock::Lockfile;
+use crate::paths::{LibrarianPaths, RuleDest};
+use crate::readers::{CODEX_PROMPTS_DOC, CODEX_SKILLS_DOC, CURSOR_RULES_FORUM, TOOLS, first_wins};
+use crate::refs::{RefContext, find_refs, is_translatable};
+use crate::state::MachineState;
+use crate::stats::visible_skills;
+use crate::status::{CellState, build_status};
+use crate::sync::{RULES_BLOCK, plan_desired};
+
+pub const SPEC_URL: &str = "https://agentskills.io/specification";
+pub const BEST_PRACTICES_URL: &str =
+    "https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices";
+pub const CLAUDE_SKILLS_URL: &str = "https://code.claude.com/docs/en/skills";
+
+pub const MAX_NAME: usize = 64;
+pub const MAX_DESCRIPTION: usize = 1024;
+pub const CLAUDE_LISTING_CAP: usize = 1536;
+pub const RECOMMENDED_MAX_LINES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Target>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub findings: Vec<Finding>,
+    pub skills_checked: usize,
+}
+
+impl DoctorReport {
+    pub fn count(&self, severity: Severity) -> usize {
+        self.findings.iter().filter(|f| f.severity == severity).count()
+    }
+}
+
+struct Out(Vec<Finding>);
+
+impl Out {
+    fn push(
+        &mut self,
+        severity: Severity,
+        code: &'static str,
+        subject: impl Into<String>,
+        target: Option<Target>,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) {
+        self.0.push(Finding {
+            severity,
+            code,
+            subject: subject.into(),
+            target,
+            message: message.into(),
+            hint,
+        });
+    }
+}
+
+pub fn run_doctor(
+    paths: &LibrarianPaths,
+    config: &Config,
+    lock: &Lockfile,
+    state: &MachineState,
+    remote: bool,
+) -> Result<DoctorReport> {
+    let mut out = Out(Vec::new());
+    let plugins = ClaudePluginIndex::scan(&paths.claude_installed_plugins_file());
+    let ctx = RefContext::from_lock(lock);
+    let visible = visible_skills(paths, &plugins);
+    let mut skills_checked = 0;
+
+    // Sources
+    for src in &config.sources {
+        let dir = paths.source_dir(src);
+        if !dir.exists() {
+            out.push(Severity::Error, "source.missing", &src.name, None,
+                format!("source folder {} does not exist", dir.display()),
+                Some("run `librarian sync` (git sources are cloned on sync)".into()));
+        }
+        match lock.sources.get(&src.name) {
+            None => out.push(Severity::Error, "source.unlocked", &src.name, None,
+                "not in librarian.lock yet", Some("run `librarian sync`".into())),
+            Some(l) if l.artifacts.is_empty() => out.push(Severity::Warn, "source.empty", &src.name, None,
+                "provides no skills, commands or rules (check its `plugins`/`skills` filters)", None),
+            _ => {}
+        }
+    }
+
+    let plan = match plan_desired(paths, config, lock) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            out.push(Severity::Error, "plan.invalid", "librarian.toml", None, format!("{e:#}"), None);
+            None
+        }
+    };
+
+    // Names each source offers before `skills` filters, to tell "filtered out" from "gone".
+    let mut offered: BTreeMap<String, String> = BTreeMap::new();
+    for src in &config.sources {
+        let unfiltered = crate::config::SourceConfig { skills: Vec::new(), ..src.clone() };
+        if let Ok(found) = crate::discovery::discover_source(&paths.source_dir(src), &unfiltered) {
+            for a in found.artifacts {
+                offered.entry(a.name).or_insert_with(|| src.name.clone());
+            }
+        }
+    }
+
+    // Managed content, checked once at the source
+    let mut managed_names = BTreeSet::new();
+    for src in &config.sources {
+        let Some(locked) = lock.sources.get(&src.name) else { continue };
+        let dir = paths.source_dir(src);
+        for a in &locked.artifacts {
+            managed_names.insert(a.name.clone());
+            let path = if a.rel_path == "." { dir.clone() } else { dir.join(&a.rel_path) };
+            let subject = format!("{} {}", a.kind, a.name);
+
+            if a.kind == ArtifactKind::Skill
+                && let Some(info) = SkillInfo::read(&path)
+            {
+                skills_checked += 1;
+                lint_skill(&info, &subject, &mut out);
+                if info.symlinks > 0 {
+                    out.push(Severity::Warn, "install.symlink-skipped", &subject, None,
+                        format!("{} symlink(s) in the skill folder are not installed (only regular files are copied)", info.symlinks),
+                        Some("replace the symlinks with real files upstream".into()));
+                }
+            }
+
+            let refs: BTreeSet<_> = artifact_texts(&path, a.kind)
+                .iter()
+                .flat_map(|t| find_refs(t, &ctx))
+                .collect();
+            for r in refs.iter().filter(|r| !ctx.knows(&r.name)) {
+                match offered.get(&r.name) {
+                    Some(provider) => out.push(Severity::Warn, "refs.filtered-out", &subject, None,
+                        format!("references {}, which the `skills` filter of source '{provider}' leaves out", r.display()),
+                        Some(format!("add '{}' to that filter, or agents will look for a skill that is not installed", r.name))),
+                    None => out.push(Severity::Warn, "refs.unknown", &subject, None,
+                        format!("references {}, which no source provides", r.display()),
+                        Some("renamed or removed upstream? Agents will look for something that does not exist".into())),
+                }
+            }
+            let Some(plan) = &plan else { continue };
+            for &target in src.effective_targets(&config.defaults) {
+                if !plan.items.contains_key(&(target, a.kind, a.name.clone())) {
+                    continue;
+                }
+                let tool_sees: BTreeSet<&str> = visible
+                    .get(&target)
+                    .map(|v| v.iter().map(|(_, s, _)| s.name.as_str()).collect())
+                    .unwrap_or_default();
+                for r in refs.iter().filter(|r| ctx.knows(&r.name)) {
+                    let provided = plan.items.contains_key(&(target, ArtifactKind::Skill, r.name.clone()))
+                        || plan.items.contains_key(&(target, ArtifactKind::Command, r.name.clone()))
+                        || tool_sees.contains(r.name.as_str())
+                        || (target == Target::Claude && (plugins.get(ArtifactKind::Skill, &r.name).is_some()
+                            || plugins.get(ArtifactKind::Command, &r.name).is_some()));
+                    if !provided {
+                        out.push(Severity::Warn, "refs.not-installed", &subject, Some(target),
+                            format!("references {}, which is not installed for {target}", r.name),
+                            Some(format!("add {target} to the targets of the source that provides it, or drop it from the `skills` filter")));
+                    }
+                }
+            }
+        }
+    }
+
+    // Unmanaged skills the CLIs load (personal skills, hand copies), once per distinct content.
+    // Plugin skills are skipped: they are fixed upstream, not here.
+    let mut groups: BTreeMap<(String, String), (SkillInfo, BTreeSet<String>)> = BTreeMap::new();
+    for list in visible.values() {
+        for (label, info, _) in list {
+            if label.starts_with("plugin ") || managed_names.contains(&info.name) {
+                continue;
+            }
+            let hash = crate::hash::hash_dir(&info.dir).unwrap_or_default();
+            groups
+                .entry((info.name.clone(), hash))
+                .or_insert_with(|| (info.clone(), BTreeSet::new()))
+                .1
+                .insert(label.clone());
+        }
+    }
+    for ((name, _), (info, labels)) in &groups {
+        skills_checked += 1;
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        lint_skill(info, &format!("{name} (unmanaged, in {})", labels.join(", ")), &mut out);
+    }
+
+    // What each CLI actually sees
+    for tool in TOOLS {
+        let Some(list) = visible.get(&tool) else { continue };
+        let mut where_seen: BTreeMap<&str, Vec<(&str, &SkillInfo)>> = BTreeMap::new();
+        for (label, info, _) in list {
+            where_seen.entry(info.name.as_str()).or_default().push((label.as_str(), info));
+        }
+        let dedupe = first_wins(tool);
+        for (name, copies) in where_seen.iter().filter(|(_, c)| c.len() > 1) {
+            let labels: Vec<&str> = copies.iter().map(|(l, _)| *l).collect();
+            if !dedupe {
+                out.push(Severity::Warn, "readers.duplicate", *name, Some(tool),
+                    format!("{tool} loads this skill {} times: {}", labels.len(), labels.join(", ")),
+                    Some("keep one copy; two listings cost context twice and can disagree".into()));
+                continue;
+            }
+            let hashes: BTreeSet<String> = copies
+                .iter()
+                .map(|(_, s)| crate::hash::hash_dir(&s.dir).unwrap_or_default())
+                .collect();
+            if hashes.len() > 1 {
+                out.push(Severity::Warn, "readers.shadowed", *name, Some(tool),
+                    format!("{tool} uses the copy in {}; the different copy in {} is ignored", labels[0], labels[1..].join(", ")),
+                    Some("delete the copy you do not want, so edits land where the CLI reads".into()));
+            }
+        }
+        let chars: usize = where_seen
+            .values()
+            .flat_map(|copies| if dedupe { &copies[..1] } else { &copies[..] })
+            .map(|(_, s)| s.listing_chars())
+            .sum();
+        let listed: usize = where_seen.values().map(|c| if dedupe { 1 } else { c.len() }).sum();
+        let tokens = estimate_tokens(chars);
+        let (severity, hint) = if tool == Target::Claude {
+            (Severity::Info, Some(format!(
+                "Claude Code gives this listing 1% of the context window by default (about 2,000 tokens at 200k, 10,000 at 1M) and cuts the descriptions of the least-used skills beyond it. `/context` in Claude Code shows the real figure. {CLAUDE_SKILLS_URL}"
+            )))
+        } else {
+            (Severity::Info, None)
+        };
+        if !list.is_empty() {
+            out.push(severity, "context.listing", tool.as_str(), Some(tool),
+                format!("{listed} skills, {chars} characters of names and descriptions (~{tokens} tokens) in every session"),
+                hint);
+        }
+    }
+
+    // Codex: skills moved to ~/.agents/skills, custom prompts are deprecated
+    if let Some(legacy) = paths.legacy_skills_dir(Target::Codex) {
+        let left: Vec<String> = crate::inventory::list_skills(&legacy).into_iter().map(|s| s.name).collect();
+        if !left.is_empty() {
+            out.push(Severity::Info, "codex.legacy-skills", "~/.codex/skills", Some(Target::Codex),
+                format!("{} skill(s) still in ~/.codex/skills ({}); current Codex docs list ~/.agents/skills for personal skills", left.len(), left.join(", ")),
+                Some(format!("`librarian adopt <names...> --from codex` moves them into your personal source and installs them where Codex looks. {CODEX_SKILLS_DOC}")));
+        }
+    }
+    let codex_commands: usize = config
+        .sources
+        .iter()
+        .filter(|s| s.effective_targets(&config.defaults).contains(&Target::Codex))
+        .filter_map(|s| lock.sources.get(&s.name))
+        .flat_map(|l| l.artifacts.iter())
+        .filter(|a| a.kind == ArtifactKind::Command)
+        .count();
+    if codex_commands > 0 {
+        out.push(Severity::Info, "codex.prompts-deprecated", "~/.codex/prompts", Some(Target::Codex),
+            format!("{codex_commands} command(s) are installed as Codex custom prompts, which Codex has deprecated in favor of skills; recent versions may not load them"),
+            Some(CODEX_PROMPTS_DOC.into()));
+    }
+
+    // Install state (drift, conflicts, plugin lag)
+    let st = build_status(paths, config, lock, state, remote, false)?;
+    for s in &st.sources {
+        if s.upstream_outdated {
+            out.push(Severity::Info, "source.upstream", &s.name, None, "upstream has new commits",
+                Some("`librarian diff` shows what changed, `librarian update` installs it".into()));
+        }
+        if let Some(e) = &s.remote_error {
+            out.push(Severity::Warn, "source.remote", &s.name, None, format!("remote check failed: {e}"), None);
+        }
+    }
+    for row in &st.rows {
+        for (target, cell) in &row.cells {
+            let subject = format!("{} {}", row.kind, row.name);
+            let (code, message, hint): (&'static str, String, Option<String>) = match cell.state {
+                CellState::Drifted => ("install.drifted", "edited locally; sync will not overwrite it".into(),
+                    Some("move the change into the source (or `librarian adopt`), or `librarian sync --force` to discard it".into())),
+                CellState::Missing => ("install.missing", "not installed".into(), Some("run `librarian sync`".into())),
+                CellState::Outdated => ("install.outdated", "older than librarian.lock".into(), Some("run `librarian sync`".into())),
+                CellState::Conflict => ("install.conflict", "an unmanaged copy with different content blocks the install".into(),
+                    Some(format!("`librarian adopt {} --from {target}` keeps yours; `librarian sync --force` replaces it", row.name))),
+                CellState::PluginDiff => ("claude.plugin-differs",
+                    format!("Claude's native plugin has a different version ({})", cell.detail.clone().unwrap_or_default()),
+                    Some("update the plugin in Claude Code (`/plugin`), or `librarian update` if the lock is the older one".into())),
+                CellState::Duplicate if row.kind != ArtifactKind::Skill => ("claude.duplicate",
+                    "loaded from both the native plugin and ~/.claude/commands".into(), Some("delete one copy".into())),
+                _ => continue,
+            };
+            out.push(Severity::Warn, code, subject, Some(*target), message, hint);
+        }
+    }
+
+    // Rules
+    let cursor_rules: Vec<String> = fs::read_dir(paths.home_dir.join(".cursor/rules"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "mdc"))
+        .map(|e| e.path().file_stem().unwrap_or_default().to_string_lossy().to_string())
+        .collect();
+    let managed_rules: BTreeSet<&str> = lock
+        .sources
+        .values()
+        .flat_map(|l| l.artifacts.iter())
+        .filter(|a| a.kind == ArtifactKind::Rule)
+        .map(|a| a.name.as_str())
+        .collect();
+    let mut cursor_rules = cursor_rules;
+    cursor_rules.sort();
+    let (adopted, pending): (Vec<String>, Vec<String>) = cursor_rules
+        .into_iter()
+        .partition(|r| managed_rules.contains(r.as_str()));
+    if !pending.is_empty() {
+        out.push(Severity::Warn, "rules.cursor-home", "~/.cursor/rules", Some(Target::Cursor),
+            format!("Cursor does not load this folder globally, so these rules are not applied anywhere: {}", pending.join(", ")),
+            Some(format!("`librarian adopt {} --kind rule --from cursor` makes them personal rules for Claude, Codex and Gemini; then paste `librarian rules` into Cursor Settings > Rules > User Rules. Rules about one project belong in that project's .cursor/rules instead. {CURSOR_RULES_FORUM}", pending.join(" "))));
+    }
+    if !adopted.is_empty() {
+        out.push(Severity::Info, "rules.cursor-home-adopted", "~/.cursor/rules", Some(Target::Cursor),
+            format!("already in your rules, so these .mdc copies do nothing and can be deleted: {}", adopted.join(", ")),
+            Some("make sure Cursor gets them through Settings > Rules > User Rules (`librarian rules`)".into()));
+    }
+    let manual_rules = config.sources.iter().any(|s| {
+        s.effective_targets(&config.defaults).contains(&Target::Cursor)
+            && lock.sources.get(&s.name).is_some_and(|l| l.artifacts.iter().any(|a| a.kind == ArtifactKind::Rule))
+    });
+    if manual_rules && adopted.is_empty() && paths.rule_dest(Target::Cursor, "") == RuleDest::Manual {
+        out.push(Severity::Info, "rules.cursor-manual", "rules", Some(Target::Cursor),
+            "Cursor has no global rules file the Librarian can write",
+            Some("paste the output of `librarian rules --target cursor` into Cursor Settings > Rules > User Rules".into()));
+    }
+
+    // Leftovers
+    for target in Target::ALL {
+        for dir in [Some(paths.target_skills_dir(target)), paths.target_commands_dir(target)].into_iter().flatten() {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with(".librarian-tmp-") {
+                    out.push(Severity::Warn, "fs.staging-leftover", e.path().display().to_string(), Some(target),
+                        "staging folder left by an interrupted sync", Some("safe to delete".into()));
+                }
+            }
+        }
+    }
+    for rec in state.installed.values() {
+        if rec.name == RULES_BLOCK {
+            continue;
+        }
+        if paths.artifact_path(rec.target, rec.kind, &rec.name).is_some_and(|p| !p.exists()) {
+            out.push(Severity::Info, "state.orphan", format!("{} {}", rec.kind, rec.name), Some(rec.target),
+                "recorded as installed but missing on disk", Some("run `librarian sync`".into()));
+        }
+    }
+
+    let mut findings = out.0;
+    findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.code.cmp(b.code)).then(a.subject.cmp(&b.subject)));
+    Ok(DoctorReport { findings, skills_checked })
+}
+
+/// Spec and size checks for one skill folder.
+fn lint_skill(info: &SkillInfo, subject: &str, out: &mut Out) {
+    if !info.has_frontmatter {
+        out.push(Severity::Error, "spec.frontmatter", subject, None,
+            "SKILL.md has no YAML frontmatter, so CLIs cannot tell what it is for",
+            Some(format!("start the file with ---, name and description, ---. {SPEC_URL}")));
+        return;
+    }
+    if !info.yaml_valid {
+        out.push(Severity::Warn, "spec.yaml", subject, None,
+            "frontmatter is not valid YAML (often an unquoted colon in the description); stricter CLIs may skip the skill",
+            Some("quote the value: description: \"...\"".into()));
+    }
+    match &info.declared_name {
+        None => out.push(Severity::Warn, "spec.name-missing", subject, None,
+            "no `name` in the frontmatter (required by the Agent Skills spec)", Some(SPEC_URL.into())),
+        Some(n) if *n != info.name => out.push(Severity::Error, "spec.name-mismatch", subject, None,
+            format!("frontmatter name '{n}' differs from the folder name '{}'", info.name),
+            Some(format!("the spec requires them to match. {SPEC_URL}"))),
+        Some(n) if crate::scaffold::validate_name(n).is_err() => out.push(Severity::Warn, "spec.name-format", subject, None,
+            format!("name '{n}' is not 1-{MAX_NAME} lowercase letters, digits and single hyphens"), Some(SPEC_URL.into())),
+        _ => {}
+    }
+    let desc_len = info.description.as_deref().map_or(0, |d| d.chars().count());
+    if desc_len == 0 {
+        out.push(Severity::Error, "spec.description-missing", subject, None,
+            "no description; agents decide when to load a skill from its description", Some(SPEC_URL.into()));
+    } else if desc_len > MAX_DESCRIPTION {
+        out.push(Severity::Error, "spec.description-length", subject, None,
+            format!("description is {desc_len} characters; the spec allows {MAX_DESCRIPTION}"), Some(SPEC_URL.into()));
+    }
+    let listed = desc_len + info.when_to_use.as_deref().map_or(0, |w| w.chars().count());
+    if listed > CLAUDE_LISTING_CAP {
+        out.push(Severity::Warn, "claude.description-cap", subject, Some(Target::Claude),
+            format!("description + when_to_use is {listed} characters; Claude Code cuts it at {CLAUDE_LISTING_CAP}"),
+            Some(CLAUDE_SKILLS_URL.into()));
+    }
+    if info.lines > RECOMMENDED_MAX_LINES {
+        out.push(Severity::Warn, "size.skill-md", subject, None,
+            format!("SKILL.md is {} lines ({} words); Anthropic recommends under {RECOMMENDED_MAX_LINES}, with details in files the skill reads on demand", info.lines, info.words),
+            Some(BEST_PRACTICES_URL.into()));
+    }
+}
+
+/// Prose that ends up in front of an agent: the markdown of a skill (not its templates), or the
+/// command/rule file.
+pub fn artifact_texts(path: &Path, kind: ArtifactKind) -> Vec<String> {
+    match kind {
+        ArtifactKind::Skill => WalkDir::new(path)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().strip_prefix(path).is_ok_and(is_translatable))
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .collect(),
+        ArtifactKind::Command | ArtifactKind::Rule => fs::read_to_string(path).into_iter().collect(),
+    }
+}

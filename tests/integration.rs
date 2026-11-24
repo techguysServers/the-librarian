@@ -141,6 +141,7 @@ fn end_to_end_marketplace_sync_status_drift_update_and_prune() {
             skills: vec![],
             targets: Some(vec![Target::Cursor, Target::Codex, Target::Gemini]),
             commands: true,
+            ..Default::default()
         }],
     };
     let mut lock = Lockfile::default();
@@ -322,6 +323,7 @@ fn detects_unmanaged_conflict_and_claude_duplicate() {
             skills: vec![],
             targets: Some(vec![Target::Cursor]),
             commands: false,
+            ..Default::default()
         }],
     };
     let mut lock = Lockfile::default();
@@ -345,8 +347,9 @@ fn detects_unmanaged_conflict_and_claude_duplicate() {
         grilling_row.cells[&Target::Claude].state,
         CellState::Duplicate
     );
+    // Targeted by the source but blocked by a different unmanaged copy
     assert_eq!(
         grilling_row.cells[&Target::Cursor].state,
-        CellState::Unmanaged
+        CellState::Conflict
     );
 }

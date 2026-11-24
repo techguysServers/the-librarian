@@ -5,13 +5,15 @@ use std::fs;
 use std::path::Path;
 
 use crate::claude_plugins::ClaudePluginIndex;
-use crate::config::{ArtifactKind, Config, Target};
+use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, Target};
 use crate::frontmatter::parse_markdown;
 use crate::git;
-use crate::hash::{hash_dir, hash_file, short_hash};
+use crate::hash::{hash_bytes, hash_path, short_hash};
 use crate::lock::Lockfile;
-use crate::paths::LibrarianPaths;
+use crate::paths::{LibrarianPaths, RuleDest};
+use crate::rules;
 use crate::state::MachineState;
+use crate::sync::{RULES_BLOCK, plan_desired};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -20,10 +22,15 @@ pub enum CellState {
     Outdated,
     Drifted,
     Missing,
+    /// Present but not installed by the Librarian, on a target the source does not install to.
     Unmanaged,
+    /// The source installs here, but an unmanaged copy with different content is in the way.
+    Conflict,
     Duplicate,
     Plugin,
     PluginDiff,
+    /// The tool has no documented global rules file; paste `librarian rules` output by hand.
+    Manual,
     NotTargeted,
 }
 
@@ -38,6 +45,8 @@ pub struct TargetCell {
 pub struct SourceSummary {
     pub name: String,
     pub repo: String,
+    pub local: bool,
+    pub artifact_count: usize,
     pub locked_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_commit: Option<String>,
@@ -65,6 +74,7 @@ pub struct UnmanagedSummary {
     pub target: Target,
     pub skills: Vec<String>,
     pub commands: Vec<String>,
+    pub rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +85,39 @@ pub struct StatusReport {
     pub unmanaged: Vec<UnmanagedSummary>,
 }
 
+impl StatusReport {
+    /// Things a person should act on. Used by `status --check` (non-zero exit when not empty).
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in &self.sources {
+            if s.upstream_outdated {
+                out.push(format!("source '{}' has upstream updates (`librarian update`)", s.name));
+            }
+            if let Some(err) = &s.remote_error {
+                out.push(format!("source '{}': remote check failed: {err}", s.name));
+            }
+            if s.locked_commit.is_some() && s.artifact_count == 0 {
+                out.push(format!("source '{}' provides nothing to install", s.name));
+            }
+        }
+        for row in &self.rows {
+            for (target, cell) in &row.cells {
+                let what = match cell.state {
+                    CellState::Drifted => "edited locally (sync will not overwrite it)",
+                    CellState::Missing => "missing (run `librarian sync`)",
+                    CellState::Outdated => "outdated (run `librarian sync`)",
+                    CellState::Conflict => "blocked by an unmanaged copy (`librarian adopt` or `sync --force`)",
+                    CellState::Duplicate => "loaded twice (native plugin and a local copy)",
+                    CellState::PluginDiff => "differs between Claude's native plugin and librarian.lock",
+                    _ => continue,
+                };
+                out.push(format!("{} '{}' on {target}: {what}", row.kind, row.name));
+            }
+        }
+        out
+    }
+}
+
 pub fn build_status(
     paths: &LibrarianPaths,
     config: &Config,
@@ -83,14 +126,21 @@ pub fn build_status(
     check_remote: bool,
     include_unmanaged_rows: bool,
 ) -> Result<StatusReport> {
-    let targets = config.active_targets();
+    let mut targets = config.active_targets();
+    if !targets.contains(&Target::Agents) && paths.target_skills_dir(Target::Agents).is_dir() {
+        // ~/.agents/skills is read by Codex and Gemini CLI, so show it even when unconfigured.
+        targets.push(Target::Agents);
+    }
+    let plan = plan_desired(paths, config, lock).ok();
     let claude_plugins = ClaudePluginIndex::scan(&paths.claude_installed_plugins_file());
 
     // 1. Source summaries (with optional remote check)
     let mut sources = Vec::new();
     for src in &config.sources {
-        let locked_commit = lock.sources.get(&src.name).map(|l| l.commit.clone());
-        let (remote_commit, remote_error) = if check_remote {
+        let locked = lock.sources.get(&src.name);
+        let locked_commit = locked.map(|l| l.commit.clone());
+        let artifact_count = locked.map(|l| l.artifacts.len()).unwrap_or(0);
+        let (remote_commit, remote_error) = if check_remote && !src.is_local() {
             match git::remote_head_commit(&src.repo, src.git_ref.as_deref()) {
                 Ok(sha) => (Some(sha), None),
                 Err(e) => (None, Some(e.to_string())),
@@ -105,7 +155,9 @@ pub fn build_status(
         };
         sources.push(SourceSummary {
             name: src.name.clone(),
-            repo: src.repo.clone(),
+            repo: src.origin(),
+            local: src.is_local(),
+            artifact_count,
             locked_commit,
             remote_commit,
             upstream_outdated,
@@ -129,13 +181,56 @@ pub fn build_status(
             let mut cells = BTreeMap::new();
 
             for &target in &targets {
-                let is_targeted = src_targets.contains(&target)
-                    && !(artifact.kind == ArtifactKind::Command
-                        && paths.command_install_path(target, &artifact.name).is_none());
+                // A skill is available to a CLI when any target of the source installs into the
+                // folder that CLI's skills live in (codex and agents share ~/.agents/skills).
+                let home = if artifact.kind == ArtifactKind::Skill {
+                    target.skill_home()
+                } else {
+                    target
+                };
+                let is_targeted = if artifact.kind == ArtifactKind::Skill {
+                    src_targets.iter().any(|t| t.skill_home() == home)
+                } else {
+                    src_targets.contains(&target)
+                        && !(artifact.kind == ArtifactKind::Command
+                            && paths.command_install_path(target, &artifact.name).is_none())
+                };
+
+                if artifact.kind == ArtifactKind::Rule {
+                    let cell = match paths.rule_dest(target, &artifact.name) {
+                        _ if !is_targeted => not_targeted(),
+                        RuleDest::Block(file) => inspect_block_rule(
+                            &file,
+                            target,
+                            &artifact.name,
+                            plan.as_ref().and_then(|p| p.block_sources_hash(target)),
+                            state,
+                        ),
+                        RuleDest::Manual => TargetCell {
+                            state: CellState::Manual,
+                            detail: Some(format!("librarian rules --target {target}")),
+                        },
+                        RuleDest::Unsupported => not_targeted(),
+                        RuleDest::File(_) => inspect_cell(
+                            paths,
+                            target,
+                            artifact.kind,
+                            &artifact.name,
+                            &artifact.source_hash,
+                            artifact.version.as_deref(),
+                            &locked_src.commit,
+                            true,
+                            state,
+                            &claude_plugins,
+                        ),
+                    };
+                    cells.insert(target, cell);
+                    continue;
+                }
 
                 let cell = inspect_cell(
                     paths,
-                    target,
+                    home,
                     artifact.kind,
                     &artifact.name,
                     &artifact.source_hash,
@@ -154,7 +249,8 @@ pub fn build_status(
                 source: src.name.clone(),
                 plugin: artifact.plugin.clone(),
                 version: artifact.version.clone(),
-                commit: Some(short_hash(&locked_src.commit).to_string()),
+                commit: (locked_src.commit != LOCAL_COMMIT)
+                    .then(|| short_hash(&locked_src.commit).to_string()),
                 cells,
             });
         }
@@ -169,7 +265,8 @@ pub fn build_status(
         let mut cells = BTreeMap::new();
         for &target in &targets {
             if target == Target::Claude {
-                let fs_exists = target_artifact_path(paths, target, *kind, name)
+                let fs_exists = paths
+                    .artifact_path(target, *kind, name)
                     .map(|p| p.exists())
                     .unwrap_or(false);
                 if fs_exists {
@@ -190,7 +287,8 @@ pub fn build_status(
                     );
                 }
             } else {
-                let fs_exists = target_artifact_path(paths, target, *kind, name)
+                let fs_exists = paths
+                    .artifact_path(target, *kind, name)
                     .map(|p| p.exists())
                     .unwrap_or(false);
                 if fs_exists {
@@ -229,8 +327,14 @@ pub fn build_status(
 
     for &target in &targets {
         let mut skills = Vec::new();
-        let skills_dir = paths.target_skills_dir(target);
-        for name in list_disk_skills(&skills_dir) {
+        let mut disk_skills: Vec<String> = paths
+            .skill_dirs(target)
+            .iter()
+            .flat_map(|d| list_disk_skills(d))
+            .collect();
+        disk_skills.sort();
+        disk_skills.dedup();
+        for name in disk_skills {
             if !known_items.contains(&(ArtifactKind::Skill, name.clone())) {
                 skills.push(name.clone());
                 unmanaged_index
@@ -254,11 +358,25 @@ pub fn build_status(
             }
         }
 
-        if !skills.is_empty() || !commands.is_empty() {
+        let mut rules = Vec::new();
+        if let Some(rules_dir) = paths.target_rules_dir(target) {
+            for name in list_disk_commands(&rules_dir, "md") {
+                if !known_items.contains(&(ArtifactKind::Rule, name.clone())) {
+                    rules.push(name.clone());
+                    unmanaged_index
+                        .entry((ArtifactKind::Rule, name))
+                        .or_default()
+                        .insert(target);
+                }
+            }
+        }
+
+        if !skills.is_empty() || !commands.is_empty() || !rules.is_empty() {
             unmanaged.push(UnmanagedSummary {
                 target,
                 skills,
                 commands,
+                rules,
             });
         }
     }
@@ -332,7 +450,7 @@ fn inspect_cell(
     state: &MachineState,
     claude_plugins: &ClaudePluginIndex,
 ) -> TargetCell {
-    let dest = target_artifact_path(paths, target, kind, name);
+    let dest = paths.artifact_path(target, kind, name);
     let fs_exists = dest.as_ref().map(|p| p.exists()).unwrap_or(false);
     let plugin_match = if target == Target::Claude {
         claude_plugins.get(kind, name)
@@ -400,10 +518,7 @@ fn inspect_cell(
         };
     }
 
-    let disk_hash = match kind {
-        ArtifactKind::Skill => hash_dir(&dest_path).ok(),
-        ArtifactKind::Command => hash_file(&dest_path).ok(),
-    };
+    let disk_hash = hash_path(&dest_path).ok();
 
     match state.get(target, kind, name) {
         Some(rec) => {
@@ -428,25 +543,48 @@ fn inspect_cell(
                 detail: None,
             }
         }
-        None => {
-            // If unmanaged on disk matches source hash for a skill, still report unmanaged until synced
-            TargetCell {
-                state: CellState::Unmanaged,
-                detail: None,
-            }
-        }
+        None => TargetCell {
+            state: CellState::Conflict,
+            detail: Some("unmanaged copy".to_string()),
+        },
     }
 }
 
-fn target_artifact_path(
-    paths: &LibrarianPaths,
+fn not_targeted() -> TargetCell {
+    TargetCell {
+        state: CellState::NotTargeted,
+        detail: None,
+    }
+}
+
+fn inspect_block_rule(
+    file: &Path,
     target: Target,
-    kind: ArtifactKind,
     name: &str,
-) -> Option<std::path::PathBuf> {
-    match kind {
-        ArtifactKind::Skill => Some(paths.skill_install_path(target, name)),
-        ArtifactKind::Command => paths.command_install_path(target, name),
+    expected_sources_hash: Option<String>,
+    state: &MachineState,
+) -> TargetCell {
+    let text = fs::read_to_string(file).ok();
+    let block = text.as_deref().and_then(rules::extract_block);
+    let rec = state.get(target, ArtifactKind::Rule, RULES_BLOCK);
+    let cell = |state: CellState, detail: Option<&str>| TargetCell {
+        state,
+        detail: detail.map(str::to_string),
+    };
+    match (block, rec) {
+        (None, _) => cell(CellState::Missing, None),
+        (Some(_), None) => cell(CellState::Conflict, Some("unrecorded block")),
+        (Some(block), Some(rec)) => {
+            if hash_bytes(block.as_bytes()) != rec.installed_hash {
+                cell(CellState::Drifted, Some("block edited locally"))
+            } else if !block.contains(&rules::rule_marker(name))
+                || expected_sources_hash.as_deref() != Some(rec.source_hash.as_str())
+            {
+                cell(CellState::Outdated, None)
+            } else {
+                cell(CellState::Synced, None)
+            }
+        }
     }
 }
 

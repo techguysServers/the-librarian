@@ -1,8 +1,13 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::fs;
+use std::path::Path;
+use walkdir::WalkDir;
 
 use crate::config::Target;
 use crate::frontmatter::parse_markdown;
+use crate::hash::{hash_entries, should_ignore_rel};
+use crate::refs::{RefContext, is_translatable, rewrite_refs};
 
 #[derive(Serialize)]
 struct GeminiCommand {
@@ -12,35 +17,37 @@ struct GeminiCommand {
 }
 
 /// Translate a Claude-style command markdown file for a given CLI target.
-pub fn translate_command(raw_md: &str, plugin_name: Option<&str>, target: Target) -> Result<String> {
+///
+/// Every target gets plugin references flattened (`/engineering:review` -> `/review`) because the
+/// Librarian installs commands without a plugin namespace, Claude included.
+pub fn translate_command(raw_md: &str, ctx: &RefContext, target: Target) -> Result<String> {
+    let rewritten = rewrite_refs(raw_md, ctx);
     match target {
-        Target::Claude => Ok(raw_md.to_string()),
+        Target::Claude | Target::Agents => Ok(rewritten),
         Target::Cursor | Target::Codex => {
-            let parsed = parse_markdown(raw_md);
-            let body = rewrite_plugin_refs(&parsed.body, plugin_name);
+            let parsed = parse_markdown(&rewritten);
             let mut out = String::new();
-            let has_fm =
-                parsed.frontmatter.description.is_some() || parsed.frontmatter.argument_hint.is_some();
-            if has_fm {
+            let fm = &parsed.frontmatter;
+            if fm.description.is_some() || fm.argument_hint.is_some() {
                 out.push_str("---\n");
-                if let Some(desc) = &parsed.frontmatter.description {
+                if let Some(desc) = &fm.description {
                     out.push_str(&format!("description: {}\n", yaml_quote(desc)));
                 }
-                if let Some(hint) = &parsed.frontmatter.argument_hint {
+                if let Some(hint) = &fm.argument_hint {
                     out.push_str(&format!("argument-hint: {}\n", yaml_quote(hint)));
                 }
                 out.push_str("---\n\n");
             }
-            out.push_str(body.trim_start_matches('\n'));
+            out.push_str(parsed.body.trim_start_matches('\n'));
             if !out.ends_with('\n') {
                 out.push('\n');
             }
             Ok(out)
         }
         Target::Gemini => {
-            let parsed = parse_markdown(raw_md);
-            let rewritten = rewrite_plugin_refs(&parsed.body, plugin_name);
-            let prompt = rewritten
+            let parsed = parse_markdown(&rewritten);
+            let prompt = parsed
+                .body
                 .replace("$ARGUMENTS", "{{args}}")
                 .trim_start_matches('\n')
                 .to_string();
@@ -50,46 +57,81 @@ pub fn translate_command(raw_md: &str, plugin_name: Option<&str>, target: Target
             };
             toml::to_string_pretty(&doc).context("Failed to serialize Gemini command TOML")
         }
-        Target::Agents => Ok(raw_md.to_string()),
     }
 }
 
-/// Strip `<plugin>:` prefixes before skill/command slugs (e.g. `engineering:grilling` -> `grilling`,
-/// `/engineering:review` -> `/review`), without touching URLs or unrelated text.
-pub fn rewrite_plugin_refs(input: &str, plugin_name: Option<&str>) -> String {
-    let Some(plugin) = plugin_name.filter(|p| !p.is_empty()) else {
-        return input.to_string();
-    };
-    let needle = format!("{plugin}:");
-    let bytes = input.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+/// One file of a skill as it will be installed.
+#[derive(Debug, Clone)]
+pub struct RenderedFile {
+    pub rel: String,
+    pub bytes: Vec<u8>,
+    /// Unix permission bits of the source file (keeps scripts executable).
+    pub mode: Option<u32>,
+}
 
-    while i < bytes.len() {
-        if bytes[i..].starts_with(needle_bytes) {
-            let prev_ok = i == 0 || !is_ident_char(bytes[i - 1]);
-            let next_idx = i + needle_bytes.len();
-            let next_ok = next_idx < bytes.len() && is_slug_start(bytes[next_idx]);
-            if prev_ok && next_ok {
-                i = next_idx;
-                continue;
+/// Read a skill directory and translate its prose markdown. Templates, scripts and other files
+/// are copied byte for byte.
+pub fn render_skill_dir(src: &Path, ctx: &RefContext) -> Result<Vec<RenderedFile>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(src).follow_links(false) {
+        let entry = entry.with_context(|| format!("Failed to walk {}", src.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(src)?;
+        if should_ignore_rel(rel) {
+            continue;
+        }
+        let mut bytes = fs::read(entry.path())
+            .with_context(|| format!("Failed to read {}", entry.path().display()))?;
+        if is_translatable(rel)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let rewritten = rewrite_refs(text, ctx);
+            if rewritten != text {
+                bytes = rewritten.into_bytes();
             }
         }
-        // Advance one UTF-8 character safely
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        files.push(RenderedFile {
+            rel: rel.to_string_lossy().replace('\\', "/"),
+            bytes,
+            mode: file_mode(entry.path()),
+        });
     }
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(files)
+}
+
+pub fn rendered_hash(files: &[RenderedFile]) -> String {
+    hash_entries(files.iter().map(|f| (f.rel.as_str(), f.bytes.as_slice())))
+}
+
+/// A rule as a standalone file (Claude Code's `~/.claude/rules/<name>.md`). Only `paths` is kept
+/// from the frontmatter; it is the one key Claude Code documents for rules.
+pub fn render_rule_file(raw_md: &str, ctx: &RefContext) -> String {
+    let parsed = parse_markdown(&rewrite_refs(raw_md, ctx));
+    let mut out = String::new();
+    if !parsed.frontmatter.paths.is_empty() {
+        out.push_str("---\npaths:\n");
+        for p in &parsed.frontmatter.paths {
+            out.push_str(&format!("  - {}\n", yaml_quote(p)));
+        }
+        out.push_str("---\n\n");
+    }
+    out.push_str(parsed.body.trim());
+    out.push('\n');
     out
 }
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).ok().map(|m| m.permissions().mode())
 }
 
-fn is_slug_start(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit()
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
 }
 
 fn yaml_quote(s: &str) -> String {
@@ -99,15 +141,13 @@ fn yaml_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
-    #[test]
-    fn rewrites_plugin_skill_refs_safely() {
-        let text = "Use engineering:test-driven-development and /engineering:review. Keep https://example.com and my-engineering:foo intact.";
-        let out = rewrite_plugin_refs(text, Some("engineering"));
-        assert_eq!(
-            out,
-            "Use test-driven-development and /review. Keep https://example.com and my-engineering:foo intact."
-        );
+    fn ctx() -> RefContext {
+        RefContext::new(
+            ["engineering".to_string()],
+            ["grilling", "review", "linear"].map(String::from),
+        )
     }
 
     #[test]
@@ -120,27 +160,52 @@ disable-model-invocation: true
 
 Use engineering:grilling on $ARGUMENTS.
 "#;
-        let out = translate_command(raw, Some("engineering"), Target::Gemini).unwrap();
+        let out = translate_command(raw, &ctx(), Target::Gemini).unwrap();
         let parsed: toml::Value = toml::from_str(&out).unwrap();
-        assert_eq!(
-            parsed["description"].as_str(),
-            Some("Build: implement task")
-        );
+        assert_eq!(parsed["description"].as_str(), Some("Build: implement task"));
         assert!(parsed["prompt"].as_str().unwrap().contains("Use grilling on {{args}}."));
     }
 
     #[test]
     fn translates_command_for_cursor_stripping_disable_model_invocation() {
-        let raw = r#"---
-description: "Plan phase"
-disable-model-invocation: true
----
-
-Use engineering:grilling.
-"#;
-        let out = translate_command(raw, Some("engineering"), Target::Cursor).unwrap();
+        let raw = "---\ndescription: \"Plan phase\"\ndisable-model-invocation: true\n---\n\nUse engineering:grilling.\n";
+        let out = translate_command(raw, &ctx(), Target::Cursor).unwrap();
         assert!(!out.contains("disable-model-invocation"));
         assert!(out.contains("description: \"Plan phase\""));
         assert!(out.contains("Use grilling."));
+    }
+
+    #[test]
+    fn claude_commands_keep_frontmatter_but_flatten_refs() {
+        let raw = "---\ndisable-model-invocation: true\n---\nThen run /engineering:review.\n";
+        let out = translate_command(raw, &ctx(), Target::Claude).unwrap();
+        assert!(out.contains("disable-model-invocation: true"));
+        assert!(out.contains("Then run /review."));
+    }
+
+    #[test]
+    fn renders_skill_prose_but_not_templates() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("SKILL.md"), "Run /engineering:review then engineering:linear.\n").unwrap();
+        fs::create_dir_all(dir.path().join("templates")).unwrap();
+        fs::write(dir.path().join("templates/ci.yml"), "prompt: /engineering:review\n").unwrap();
+        fs::write(dir.path().join(".DS_Store"), "junk").unwrap();
+
+        let files = render_skill_dir(dir.path(), &ctx()).unwrap();
+        let get = |rel: &str| {
+            String::from_utf8(files.iter().find(|f| f.rel == rel).unwrap().bytes.clone()).unwrap()
+        };
+        assert_eq!(files.len(), 2);
+        assert_eq!(get("SKILL.md"), "Run /review then linear.\n");
+        assert_eq!(get("templates/ci.yml"), "prompt: /engineering:review\n");
+    }
+
+    #[test]
+    fn rule_file_keeps_only_paths_frontmatter() {
+        let raw = "---\ndescription: d\nglobs: \"*.ts\"\nalwaysApply: false\n---\n\n# Use engineering:linear\n";
+        assert_eq!(
+            render_rule_file(raw, &ctx()),
+            "---\npaths:\n  - \"*.ts\"\n---\n\n# Use linear\n"
+        );
     }
 }

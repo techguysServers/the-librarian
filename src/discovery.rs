@@ -65,6 +65,7 @@ pub fn discover_source(repo_dir: &Path, source: &SourceConfig) -> Result<Discove
                         ));
                         continue;
                     }
+                    let before = artifacts.len();
                     collect_dir_artifacts(
                         repo_dir,
                         &plugin_dir,
@@ -72,6 +73,14 @@ pub fn discover_source(repo_dir: &Path, source: &SourceConfig) -> Result<Discove
                         source,
                         &mut artifacts,
                     )?;
+                    if artifacts.len() == before {
+                        warnings.push(format!(
+                            "Plugin '{}' in '{}' has no skills, commands or rules{}; nothing to install from it.",
+                            plugin.name,
+                            source.name,
+                            if source.skills.is_empty() { "" } else { " matching your `skills` filter" }
+                        ));
+                    }
                 }
                 PluginSource::External(_) => {
                     if !wanted_plugins.is_empty() {
@@ -102,6 +111,13 @@ pub fn discover_source(repo_dir: &Path, source: &SourceConfig) -> Result<Discove
             ));
         }
         collect_dir_artifacts(repo_dir, repo_dir, None, source, &mut artifacts)?;
+        if artifacts.is_empty() {
+            warnings.push(format!(
+                "Source '{}' has no skills/*/SKILL.md, commands/*.md or rules/*.md{}.",
+                source.name,
+                if source.skills.is_empty() { "" } else { " matching your `skills` filter" }
+            ));
+        }
     }
 
     artifacts.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
@@ -198,6 +214,33 @@ fn collect_dir_artifacts(
                     version: parsed.frontmatter.version,
                     rel_path,
                     source_hash,
+                });
+            }
+        }
+    }
+
+    // 3. Rules under <base_dir>/rules/*.md
+    if source.rules {
+        let rules_root = base_dir.join("rules");
+        if rules_root.is_dir() {
+            for rule_file in sorted_md_files(&rules_root)? {
+                let stem = rule_file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if stem.starts_with('.') || stem.is_empty() {
+                    continue;
+                }
+                let content = fs::read_to_string(&rule_file)
+                    .with_context(|| format!("Failed to read {}", rule_file.display()))?;
+                let parsed = parse_markdown(&content);
+                out.push(LockedArtifact {
+                    kind: ArtifactKind::Rule,
+                    name: stem,
+                    plugin: plugin_name.map(|s| s.to_string()),
+                    version: parsed.frontmatter.version,
+                    rel_path: relative_posix(repo_root, &rule_file)?,
+                    source_hash: hash_file(&rule_file)?,
                 });
             }
         }

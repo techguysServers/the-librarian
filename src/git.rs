@@ -93,12 +93,100 @@ pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String>
 }
 
 pub fn remote_head_commit(repo_url: &str, git_ref: Option<&str>) -> Result<String> {
+    if let Some(r) = git_ref
+        && is_full_sha(r)
+    {
+        // Pinned to a commit: upstream can't move.
+        return Ok(r.to_lowercase());
+    }
     let ref_spec = git_ref.unwrap_or("HEAD");
-    let out = run_git(&["ls-remote", repo_url, ref_spec], None)?;
-    let sha = out
+    let peeled = format!("{ref_spec}^{{}}");
+    let out = run_git(&["ls-remote", repo_url, ref_spec, &peeled], None)?;
+    pick_remote_sha(&out, ref_spec)
+        .with_context(|| format!("No remote ref '{ref_spec}' found at {repo_url}"))
+}
+
+/// Pick the commit for `wanted` from `git ls-remote` output. Annotated tags list the tag object
+/// first; the commit is on the peeled `^{}` line. Exact branch/tag names win over suffix matches
+/// (`main` must not resolve to `refs/heads/feature/main`).
+fn pick_remote_sha(ls_remote: &str, wanted: &str) -> Option<String> {
+    let lines: Vec<(&str, &str)> = ls_remote
         .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().next())
-        .with_context(|| format!("No remote ref '{ref_spec}' found at {repo_url}"))?;
-    Ok(sha.to_string())
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            Some((parts.next()?, parts.next()?))
+        })
+        .collect();
+    let candidates = [
+        format!("refs/tags/{wanted}^{{}}"),
+        format!("refs/heads/{wanted}"),
+        format!("refs/tags/{wanted}"),
+        wanted.to_string(),
+    ];
+    for want in &candidates {
+        if let Some((sha, _)) = lines.iter().find(|(_, name)| name == want) {
+            return Some(sha.to_string());
+        }
+    }
+    lines
+        .iter()
+        .find(|(_, name)| name.ends_with(&format!("/{wanted}^{{}}")))
+        .or_else(|| lines.iter().find(|(_, name)| !name.ends_with("^{}")))
+        .map(|(sha, _)| sha.to_string())
+}
+
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `git log --format='%h %s' <from>..<to> -- <path>`: one line per commit touching `path`.
+pub fn log_subjects(repo_dir: &Path, from: &str, to: &str, path: &str) -> Result<Vec<String>> {
+    let range = format!("{from}..{to}");
+    let out = run_git(
+        &["log", "--format=%h %s", &range, "--", path],
+        Some(repo_dir),
+    )?;
+    Ok(out.lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+/// `git diff <from> <to> -- <path>`.
+pub fn diff_path(repo_dir: &Path, from: &str, to: &str, path: &str) -> Result<String> {
+    run_git(&["diff", from, to, "--", path], Some(repo_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_peeled_commit_for_annotated_tags() {
+        let out = "af7fad62eda7867e9a62f30d0b821bca28ce6a23\trefs/tags/v1.0\n\
+                   bf17bb6f8aea0872bf849848d102afb654ce5121\trefs/tags/v1.0^{}\n";
+        assert_eq!(
+            pick_remote_sha(out, "v1.0").as_deref(),
+            Some("bf17bb6f8aea0872bf849848d102afb654ce5121")
+        );
+    }
+
+    #[test]
+    fn prefers_exact_branch_over_suffix_match() {
+        let out = "1111111111111111111111111111111111111111\trefs/heads/feature/main\n\
+                   2222222222222222222222222222222222222222\trefs/heads/main\n";
+        assert_eq!(
+            pick_remote_sha(out, "main").as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+    }
+
+    #[test]
+    fn resolves_head_and_lightweight_tags() {
+        assert_eq!(
+            pick_remote_sha("abc\tHEAD\n", "HEAD").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            pick_remote_sha("def\trefs/tags/v2\n", "v2").as_deref(),
+            Some("def")
+        );
+    }
 }
