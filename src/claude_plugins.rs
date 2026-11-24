@@ -13,6 +13,8 @@ pub struct ClaudePluginArtifact {
     pub version: Option<String>,
     pub commit: Option<String>,
     pub content_hash: String,
+    /// Skill folder or command file in the plugin cache.
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +102,7 @@ impl ClaudePluginIndex {
                             version,
                             commit: commit.clone(),
                             content_hash,
+                            path: path.clone(),
                         },
                     );
                 }
@@ -133,6 +136,7 @@ impl ClaudePluginIndex {
                             version,
                             commit: commit.clone(),
                             content_hash,
+                            path: path.clone(),
                         },
                     );
                 }

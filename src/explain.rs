@@ -53,6 +53,9 @@ pub struct Explanation {
     pub source_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The item's page online (GitHub at the locked commit, or the source's `web` template).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     pub installs: Vec<Install>,
@@ -181,6 +184,7 @@ pub fn explain(
         commit: (locked.commit != LOCAL_COMMIT).then(|| short_hash(&locked.commit).to_string()),
         source_path: Some(source_path),
         description,
+        web_url: crate::view::web_url(src, &locked.commit, art),
         size: info.as_ref().map(size_of),
         installs,
         references: references.into_iter().collect(),
@@ -271,6 +275,7 @@ fn explain_unmanaged(
         commit: None,
         source_path: None,
         description: info.as_ref().and_then(|i| i.description.clone()),
+        web_url: None,
         size: info.as_ref().map(size_of),
         installs,
         references: Vec::new(),

@@ -144,6 +144,12 @@ pub struct SourceConfig {
     pub commands: bool,
     #[serde(default = "default_true")]
     pub rules: bool,
+    /// Web page for an item, used by `librarian view`. Placeholders: {kinds} (skills, commands,
+    /// rules), {kind}, {plugin}, {name}, {commit}, {path}. Without it, GitHub/GitLab sources link
+    /// to the file at the locked commit. Example for a deployed TechGuys skills app:
+    /// "https://<deploy>/#/{kinds}/{plugin}/{name}"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
 }
 
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.

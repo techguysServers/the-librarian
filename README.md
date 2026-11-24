@@ -62,11 +62,40 @@ CLI (`~/.gemini/GEMINI.md`). A rule about one project belongs in that project's 
   inside `~/.config/librarian`, committing that folder carries them to your other machines.
 - Any directory can be a local source: `librarian add ~/code/my-skills --local`.
 
+## Reading skills
+
+```bash
+librarian view grilling           # also `/build`, `engineering:linear`, a rule name
+librarian view grilling --print   # print the link instead of opening it
+```
+
+- Items from a GitHub or GitLab source open on the web at the commit you have installed, where the
+  host renders the markdown (private repos need you to be signed in). Nothing is generated.
+- An item with no web page (personal skills, hand-made copies, Claude plugin skills) is rendered
+  on demand: only that item, plus its own reference files, into
+  `~/.local/share/librarian/view/`, which is emptied on every run. The page shows the formatted
+  text, its version, source, where it is installed and how often it was used; references to other
+  items link to their web pages. `--local` renders a GitHub item this way too (offline).
+- To send a source's items somewhere else, set a page template on the source, for example a
+  deployed TechGuys skills app:
+
+  ```toml
+  [[sources]]
+  name = "techguys"
+  repo = "https://github.com/techguysServers/skills.git"
+  web = "https://<your-deploy>/#/{kinds}/{plugin}/{name}"
+  ```
+
+  Placeholders: `{kinds}` (skills, commands, rules), `{kind}`, `{plugin}`, `{name}`, `{commit}`,
+  `{path}`.
+
+`librarian explain <name>` also prints the item's link.
+
 ## Health and understanding
 
 | Command | What it tells you |
 |---|---|
-| `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual` |
+| `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for hooks and CI) |
 | `librarian doctor [--strict]` | Spec violations, oversized skills, references to skills that are not installed or no longer exist, a CLI loading the same skill twice, drift, plugin lag, ignored rule files, context cost |
 | `librarian explain <name>` | One item: source, version, size, listing cost, where it is installed, what references it, which commands load it (`flow.yaml`), how often it was used |

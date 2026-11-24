@@ -109,6 +109,9 @@ pub enum Commands {
         /// Do not sync rules from this source
         #[arg(long)]
         no_rules: bool,
+        /// Web page template for `librarian view`, e.g. "https://<deploy>/#/{kinds}/{plugin}/{name}"
+        #[arg(long)]
+        web: Option<String>,
         /// Preview without writing CLI files
         #[arg(short = 'n', long)]
         dry_run: bool,
@@ -216,6 +219,22 @@ pub enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Read a skill, command or rule without raw markdown: opens its page on GitHub (or the
+    /// source's `web` page), or renders just that item locally when it has no web page
+    View {
+        /// Name, `/command` or `plugin:name`
+        name: String,
+        /// Use the local page even when the item has a web page
+        #[arg(long)]
+        local: bool,
+        /// Print the link instead of opening a browser
+        #[arg(long)]
+        print: bool,
+        /// Usage window in days shown on a local page
+        #[arg(long, default_value_t = 30)]
+        days: u32,
     },
 
     /// Print the rules a CLI should get, for CLIs with no global rules file (Cursor: paste into

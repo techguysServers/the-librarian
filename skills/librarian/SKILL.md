@@ -20,6 +20,7 @@ you need to reason over results.
 | What is this skill, who loads it, is it used? | `librarian explain <name>` (also `/command`, `plugin:name`) |
 | How much context do skills cost, which are unused? | `librarian stats --days 30` |
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
+| Show me / let me read a skill | `librarian view <name> --print` gives a link: its GitHub page, or a formatted local page for items with none |
 
 Report findings in plain words and quote the hint `doctor` gives. Do not run `update` or
 `sync --force` without the user's go-ahead: they change files in every CLI folder.

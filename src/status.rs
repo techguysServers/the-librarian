@@ -67,6 +67,9 @@ pub struct ArtifactRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub cells: BTreeMap<Target, TargetCell>,
+    /// When Claude's native plugin differs from the lock: is the plugin the newer side?
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_newer: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,7 +111,11 @@ impl StatusReport {
                     CellState::Outdated => "outdated (run `librarian sync`)",
                     CellState::Conflict => "blocked by an unmanaged copy (`librarian adopt` or `sync --force`)",
                     CellState::Duplicate => "loaded twice (native plugin and a local copy)",
-                    CellState::PluginDiff => "differs between Claude's native plugin and librarian.lock",
+                    CellState::PluginDiff => match row.plugin_newer {
+                        Some(true) => "Claude's native plugin is newer than librarian.lock (run `librarian update`)",
+                        Some(false) => "Claude's native plugin is older than librarian.lock (update it in Claude Code with /plugin)",
+                        None => "differs between Claude's native plugin and librarian.lock",
+                    },
                     _ => continue,
                 };
                 out.push(format!("{} '{}' on {target}: {what}", row.kind, row.name));
@@ -252,6 +259,7 @@ pub fn build_status(
                 commit: (locked_src.commit != LOCAL_COMMIT)
                     .then(|| short_hash(&locked_src.commit).to_string()),
                 cells,
+                plugin_newer: None,
             });
         }
     }
@@ -318,6 +326,7 @@ pub fn build_status(
             version: plugin_art.version.clone(),
             commit: plugin_art.commit.as_deref().map(|c| short_hash(c).to_string()),
             cells,
+            plugin_newer: None,
         });
     }
 
@@ -418,9 +427,12 @@ pub fn build_status(
                 version,
                 commit: None,
                 cells,
+                plugin_newer: None,
             });
         }
     }
+
+    describe_plugin_differences(paths, config, lock, &claude_plugins, &mut rows);
 
     rows.sort_by(|a, b| {
         a.source
@@ -547,6 +559,55 @@ fn inspect_cell(
             state: CellState::Conflict,
             detail: Some("unmanaged copy".to_string()),
         },
+    }
+}
+
+/// For each Claude `plugin!` cell, work out which side is newer from the source's git history and
+/// say it in plain words: "newer: 0.10.2 vs 0.10.1", "older: 0.20.0 vs 0.21.0",
+/// "newer: 0.21.0, content differs" (same version number, different text).
+fn describe_plugin_differences(
+    paths: &LibrarianPaths,
+    config: &Config,
+    lock: &Lockfile,
+    plugins: &ClaudePluginIndex,
+    rows: &mut [ArtifactRow],
+) {
+    let mut cache: BTreeMap<(String, String), Option<bool>> = BTreeMap::new();
+    for row in rows.iter_mut() {
+        if row.cells.get(&Target::Claude).map(|c| c.state) != Some(CellState::PluginDiff) {
+            continue;
+        }
+        let (Some(src), Some(plugin_art)) = (
+            config.sources.iter().find(|s| s.name == row.source),
+            plugins.get(row.kind, &row.name),
+        ) else {
+            continue;
+        };
+        let Some(locked) = lock.sources.get(&src.name) else { continue };
+        let newer = match plugin_art.commit.as_deref() {
+            Some(pc) if !src.is_local() => *cache
+                .entry((src.name.clone(), pc.to_string()))
+                .or_insert_with(|| git::is_newer_commit(&paths.source_dir(src), &locked.commit, pc)),
+            _ => None,
+        };
+        let what = match (plugin_art.version.as_deref(), row.version.as_deref()) {
+            (Some(p), Some(l)) if p != l => format!("{p} vs {l}"),
+            (Some(p), Some(_)) => format!("{p}, content differs"),
+            _ => format!(
+                "{} vs {}",
+                plugin_art.commit.as_deref().map(short_hash).unwrap_or("?"),
+                short_hash(&locked.commit)
+            ),
+        };
+        let detail = match newer {
+            Some(true) => format!("newer: {what}"),
+            Some(false) => format!("older: {what}"),
+            None => what,
+        };
+        row.plugin_newer = newer;
+        if let Some(cell) = row.cells.get_mut(&Target::Claude) {
+            cell.detail = Some(detail);
+        }
     }
 }
 

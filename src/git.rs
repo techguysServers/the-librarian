@@ -139,6 +139,43 @@ fn is_full_sha(s: &str) -> bool {
     s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Whether `sha` is a commit present in the local clone.
+pub fn has_commit(repo_dir: &Path, sha: &str) -> bool {
+    run_git(&["cat-file", "-e", &format!("{sha}^{{commit}}")], Some(repo_dir)).is_ok()
+}
+
+/// Whether `ancestor` is an ancestor of `descendant` (None when git cannot tell).
+pub fn is_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?
+        .status;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Is commit `other` newer than `locked` in this clone's history? A commit the clone has never
+/// seen is newer: the clone holds every commit up to the locked one.
+pub fn is_newer_commit(repo_dir: &Path, locked: &str, other: &str) -> Option<bool> {
+    if !other.chars().all(|c| c.is_ascii_hexdigit()) || other.len() < 7 || locked.starts_with(other) || other.starts_with(locked) {
+        return None;
+    }
+    if !has_commit(repo_dir, other) {
+        return Some(true);
+    }
+    match (is_ancestor(repo_dir, locked, other), is_ancestor(repo_dir, other, locked)) {
+        (Some(true), _) => Some(true),
+        (_, Some(true)) => Some(false),
+        _ => None,
+    }
+}
+
 /// `git log --format='%h %s' <from>..<to> -- <path>`: one line per commit touching `path`.
 pub fn log_subjects(repo_dir: &Path, from: &str, to: &str, path: &str) -> Result<Vec<String>> {
     let range = format!("{from}..{to}");

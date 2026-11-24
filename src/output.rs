@@ -380,6 +380,11 @@ pub fn print_explain(e: &crate::explain::Explanation) {
         println!("  {}", d.dimmed());
     }
     let row = |label: &str, value: String| println!("  {:<14} {}", label.bold(), value);
+    let read = match &e.web_url {
+        Some(url) => format!("{url}  (`librarian view {}` opens it)", e.name),
+        None => format!("`librarian view {}` opens it as a formatted page", e.name),
+    };
+    row("Read", read);
     if let Some(p) = &e.source_path {
         row("Source", p.display().to_string());
     }

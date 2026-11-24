@@ -91,3 +91,42 @@ fn new_skill_then_sync_installs_it_and_explain_finds_it() {
     assert_eq!(code, 1);
     assert!(err.contains("Invalid name"), "{err}");
 }
+
+#[test]
+fn view_renders_only_the_requested_item() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    assert_eq!(librarian(h, &["init"]).0, 0);
+    assert_eq!(librarian(h, &["new", "skill", "deploy-notes", "-d", "Write deploy notes."]).0, 0);
+    let skill_dir = h.join(".config/librarian/personal/skills/deploy-notes");
+    write(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: deploy-notes\ndescription: Write deploy notes.\n---\n# Deploy notes\n\nRead [the format](references/format.md).\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+    );
+    write(&skill_dir.join("references/format.md"), "# Format\n\nBack to [the skill](../SKILL.md).\n");
+    assert_eq!(librarian(h, &["new", "skill", "other", "-d", "Other."]).0, 0);
+    assert_eq!(librarian(h, &["sync"]).0, 0);
+
+    // A local source has no web page, so it is rendered: that skill and its own files only.
+    let (code, out, err) = librarian(h, &["view", "deploy-notes", "--print"]);
+    assert_eq!(code, 0, "{err}");
+    let page = std::path::PathBuf::from(out.trim());
+    let view_dir = page.parent().unwrap().to_path_buf();
+    let html = fs::read_to_string(&page).unwrap();
+    assert!(html.contains("<h1>deploy-notes</h1>"));
+    assert!(html.contains("<table>"), "markdown tables are rendered");
+    assert!(html.contains("href=\"references/format.html\""), "{html}");
+    let reference = fs::read_to_string(view_dir.join("references/format.html")).unwrap();
+    assert!(reference.contains("href=\"../index.html\""), "{reference}");
+    let pages = walkdir::WalkDir::new(&view_dir).into_iter().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "html")).count();
+    assert_eq!(pages, 2, "SKILL.md and its one reference file, nothing else");
+
+    // The next item replaces it: the folder never accumulates pages.
+    let (_, out, _) = librarian(h, &["view", "other", "--print"]);
+    assert_eq!(std::path::PathBuf::from(out.trim()).parent().unwrap(), view_dir);
+    assert!(!view_dir.join("references").exists());
+
+    let (code, _, err) = librarian(h, &["view", "nope", "--print"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("'nope' is not a skill"), "{err}");
+}

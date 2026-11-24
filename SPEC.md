@@ -56,6 +56,9 @@ Codex and Gemini get all their rules in one block between `<!-- librarian:begin 
 
 ### Claude Native Plugin Visibility
 
+When Claude's native plugin differs from `librarian.lock` (`plugin!`), status compares the plugin's `gitCommitSha` with the locked commit in the source's cached clone: a commit the clone does not have, or one the locked commit is an ancestor of, is `newer` (Claude Code auto-updated; `librarian update` brings the other CLIs level); an ancestor of the locked commit is `older` (update the plugin in Claude Code). The cell names versions when they differ, "same version, content differs" when only the text changed, and commits for items without versions.
+
+
 Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugin cache paths. `status` reports:
 - `plugin` when a skill/command is loaded via Claude's native plugin at the same content/version as `librarian.lock`.
 - `plugin!` when Claude's native plugin version differs from `librarian.lock`.
@@ -85,6 +88,7 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 - `librarian explain <name|/command|plugin:name> [--days N] [--json]` - One item end to end.
 - `librarian stats [--days N] [--json]` - Context cost per CLI and usage from local Claude Code and Codex logs.
 - `librarian rules [--target cursor]` - Rules rendered as plain text for CLIs without a global rules file.
+- `librarian view <name> [--local] [--print] [--days N]` - Read one item without raw markdown: the source's `web` template if set, else the file on GitHub/GitLab at the locked commit, else (or with `--local`) a page rendered on demand. Only the requested item and its own `.md` files are rendered, into `<data dir>/view/`, which is emptied on every run (and never replaced if it was not made by `view`). Markdown via pulldown-cmark; `.md` links point at the rendered pages, other relative links at the file on disk, references to other items at their web pages.
 
 ### Deferred
 

@@ -315,9 +315,20 @@ pub fn run_doctor(
                 CellState::Outdated => ("install.outdated", "older than librarian.lock".into(), Some("run `librarian sync`".into())),
                 CellState::Conflict => ("install.conflict", "an unmanaged copy with different content blocks the install".into(),
                     Some(format!("`librarian adopt {} --from {target}` keeps yours; `librarian sync --force` replaces it", row.name))),
-                CellState::PluginDiff => ("claude.plugin-differs",
-                    format!("Claude's native plugin has a different version ({})", cell.detail.clone().unwrap_or_default()),
-                    Some("update the plugin in Claude Code (`/plugin`), or `librarian update` if the lock is the older one".into())),
+                CellState::PluginDiff => {
+                    let detail = cell.detail.clone().unwrap_or_default();
+                    match row.plugin_newer {
+                        Some(true) => ("claude.plugin-newer",
+                            format!("Claude Code already updated its plugin ({detail}); the other CLIs still have the locked version"),
+                            Some("run `librarian update` (`librarian diff` shows what changes first)".into())),
+                        Some(false) => ("claude.plugin-older",
+                            format!("Claude's native plugin is behind librarian.lock ({detail})"),
+                            Some("update it in Claude Code: /plugin, then update the marketplace".into())),
+                        None => ("claude.plugin-differs",
+                            format!("Claude's native plugin differs from librarian.lock ({detail})"),
+                            Some("`librarian diff` and `/plugin` in Claude Code show which one is current".into())),
+                    }
+                }
                 CellState::Duplicate if row.kind != ArtifactKind::Skill => ("claude.duplicate",
                     "loaded from both the native plugin and ~/.claude/commands".into(), Some("delete one copy".into())),
                 _ => continue,

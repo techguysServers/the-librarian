@@ -230,3 +230,48 @@ fn codex_skills_live_in_agents_folder_and_v1_installs_move_there() {
     let again = run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
     assert_eq!(again.count(SyncActionKind::UpToDate), again.actions.len());
 }
+
+/// Claude's native plugin cache for the `engineering` plugin at `sha`, with `grilling` as given.
+fn fake_claude_plugin(home: &std::path::Path, sha: &str, grilling: &str) {
+    let cache = home.join(".claude/plugins/cache/tg/engineering").join(&sha[..12]);
+    write(&cache.join("skills/grilling/SKILL.md"), grilling);
+    write(
+        &home.join(".claude/plugins/installed_plugins.json"),
+        &format!(
+            r#"{{"version":2,"plugins":{{"engineering@tg":[{{"installPath":"{}","gitCommitSha":"{sha}"}}]}}}}"#,
+            cache.display()
+        ),
+    );
+}
+
+#[test]
+fn plugin_differences_say_which_side_is_newer() {
+    let repo = tempdir().unwrap();
+    let old_sha = create_marketplace(repo.path());
+    let old_grilling = fs::read_to_string(repo.path().join("plugins/engineering/skills/grilling/SKILL.md")).unwrap();
+    let home = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(home.path());
+    let config = config_for(&repo.path().to_string_lossy(), vec![Target::Cursor]);
+    let mut lock = Lockfile::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+
+    // Upstream moves on; Claude Code auto-updates its plugin; the lock (and cached clone) don't.
+    let new_grilling = "---\nname: grilling\ndescription: Grill.\nmetadata:\n  version: 1.1.0\n---\nv2\n";
+    write(&repo.path().join("plugins/engineering/skills/grilling/SKILL.md"), new_grilling);
+    let new_sha = commit_all(repo.path(), "grilling 1.1.0");
+    fake_claude_plugin(home.path(), &new_sha, new_grilling);
+
+    let st = build_status(&paths, &config, &lock, &MachineState::default(), false, false).unwrap();
+    let row = st.rows.iter().find(|r| r.name == "grilling").unwrap();
+    assert_eq!(row.plugin_newer, Some(true));
+    assert_eq!(row.cells[&Target::Claude].detail.as_deref(), Some("newer: 1.1.0 vs 1.0.0"));
+    assert!(st.problems().iter().any(|p| p.contains("newer than librarian.lock (run `librarian update`)")));
+
+    // After `update` the lock is ahead of a plugin still on the old commit.
+    resolve_sources(&paths, &config, &mut lock, Some(&BTreeSet::new())).unwrap();
+    fake_claude_plugin(home.path(), &old_sha, &old_grilling);
+    let st = build_status(&paths, &config, &lock, &MachineState::default(), false, false).unwrap();
+    let row = st.rows.iter().find(|r| r.name == "grilling").unwrap();
+    assert_eq!(row.plugin_newer, Some(false));
+    assert_eq!(row.cells[&Target::Claude].detail.as_deref(), Some("older: 1.0.0 vs 1.1.0"));
+}

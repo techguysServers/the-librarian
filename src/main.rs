@@ -19,7 +19,7 @@ use the_librarian::paths::LibrarianPaths;
 use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
 use the_librarian::sync::{SyncOptions, SyncReport};
-use the_librarian::{explain, git, output, scaffold, stats, status, sync};
+use the_librarian::{explain, git, output, scaffold, stats, status, sync, view};
 
 fn main() -> ExitCode {
     match run() {
@@ -57,11 +57,12 @@ fn run() -> Result<ExitCode> {
             targets,
             no_commands,
             no_rules,
+            web,
             dry_run,
             force,
             json,
         } => {
-            let source = build_source(&paths, repo, name, git_ref, local, plugins, skills, targets, !no_commands, !no_rules)?;
+            let source = build_source(&paths, repo, name, git_ref, local, plugins, skills, targets, !no_commands, !no_rules, web)?;
             cmd_add(&paths, source, SyncOptions { dry_run, force }, json)
         }
         Commands::Remove { name, dry_run, force, json } => {
@@ -76,6 +77,7 @@ fn run() -> Result<ExitCode> {
         Commands::Doctor { remote, strict, json } => cmd_doctor(&paths, remote, strict, json),
         Commands::Explain { name, days, json } => cmd_explain(&paths, &name, days, json),
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
+        Commands::View { name, local, print, days } => cmd_view(&paths, &name, local, print, days),
         Commands::Rules { target } => cmd_rules(&paths, target),
     }
 }
@@ -270,6 +272,7 @@ fn build_source(
     targets: Option<Vec<Target>>,
     commands: bool,
     rules: bool,
+    web: Option<String>,
 ) -> Result<SourceConfig> {
     let expanded = paths.resolve_user_path(&repo);
     let looks_local = local || repo.starts_with('~') || repo.starts_with('.') || repo.starts_with('/');
@@ -304,6 +307,7 @@ fn build_source(
         targets,
         commands,
         rules,
+        web,
     })
 }
 
@@ -507,6 +511,40 @@ fn cmd_stats(paths: &LibrarianPaths, days: u32, json: bool) -> Result<ExitCode> 
         print_json(&report)?;
     } else {
         output::print_stats(&report);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_view(paths: &LibrarianPaths, name: &str, local: bool, print: bool, days: u32) -> Result<ExitCode> {
+    let config = load_config_or_default(paths)?;
+    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let state = MachineState::load_or_default(&paths.state_file())?;
+    let items = view::collect_items(paths, &config, &lock, &state, days)?;
+    let Some(item) = view::find(&items, name) else {
+        bail!("'{name}' is not a skill, command or rule your CLIs load. `librarian status --all` lists them.");
+    };
+
+    let (target, what) = match (&item.web_url, local) {
+        (Some(url), false) => (url.clone(), format!("on {}", view::web_label(url))),
+        _ => {
+            let page = view::render_item_page(
+                &paths.data_dir.join("view"),
+                item,
+                &items,
+                &RefContext::from_lock(&lock),
+                days,
+            )?;
+            (page.display().to_string(), "as a local page".to_string())
+        }
+    };
+
+    if print {
+        println!("{target}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    match view::open_in_browser(&target) {
+        Ok(()) => println!("Opened {} {what}: {target}", item.name),
+        Err(e) => println!("Could not open a browser ({e}). Open this yourself:\n{target}"),
     }
     Ok(ExitCode::SUCCESS)
 }

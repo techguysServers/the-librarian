@@ -128,6 +128,24 @@ pub fn find_refs(text: &str, ctx: &RefContext) -> Vec<Reference> {
         .collect()
 }
 
+/// Byte ranges of references to known plugins (a leading `/` included), for linking them.
+pub fn ref_spans(text: &str, ctx: &RefContext) -> Vec<(usize, usize, Reference)> {
+    let bytes = text.as_bytes();
+    scan(text, &ctx.plugins)
+        .into_iter()
+        .map(|h| {
+            let slash = h.start > 0 && bytes[h.start - 1] == b'/';
+            let start = if slash { h.start - 1 } else { h.start };
+            let reference = Reference {
+                plugin: ctx.plugins[h.plugin_idx].clone(),
+                name: text[h.name_start..h.end].to_string(),
+                slash,
+            };
+            (start, h.end, reference)
+        })
+        .collect()
+}
+
 /// Strip `<plugin>:` from references whose name is a known artifact. Unknown names are left
 /// intact so `librarian doctor` can report them.
 pub fn rewrite_refs(text: &str, ctx: &RefContext) -> String {
