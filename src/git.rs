@@ -1,0 +1,104 @@
+use anyhow::{Context, Result, bail};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
+        .output()
+        .with_context(|| format!("Failed to execute `git {}`", args.join(" ")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("`git {}` failed: {}", args.join(" "), detail);
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<()> {
+    if dest.join(".git").exists() {
+        // Keep origin URL aligned if user changed it in librarian.toml
+        let current = run_git(&["remote", "get-url", "origin"], Some(dest)).unwrap_or_default();
+        if current != repo_url {
+            run_git(&["remote", "set-url", "origin", repo_url], Some(dest))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let dest_str = dest
+        .to_str()
+        .with_context(|| format!("Non-UTF8 path: {}", dest.display()))?;
+    run_git(&["clone", "--quiet", repo_url, dest_str], None)?;
+    Ok(())
+}
+
+pub fn fetch_origin(repo_dir: &Path) -> Result<()> {
+    run_git(&["fetch", "--quiet", "--tags", "--prune", "origin"], Some(repo_dir))?;
+    Ok(())
+}
+
+pub fn head_commit(repo_dir: &Path) -> Result<String> {
+    run_git(&["rev-parse", "HEAD"], Some(repo_dir))
+}
+
+pub fn checkout_commit(repo_dir: &Path, commit: &str) -> Result<()> {
+    if run_git(&["cat-file", "-e", &format!("{commit}^{{commit}}")], Some(repo_dir)).is_err() {
+        fetch_origin(repo_dir)?;
+    }
+    run_git(&["checkout", "--quiet", "--detach", commit], Some(repo_dir))?;
+    Ok(())
+}
+
+pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String> {
+    fetch_origin(repo_dir)?;
+    let target_ref = match git_ref {
+        Some(r) => {
+            // Try origin/<ref> first (branch), fall back to literal ref (tag or commit)
+            let remote_branch = format!("origin/{r}");
+            if run_git(&["rev-parse", "--verify", &remote_branch], Some(repo_dir)).is_ok() {
+                remote_branch
+            } else {
+                r.to_string()
+            }
+        }
+        None => {
+            // Resolve origin/HEAD, falling back to origin/main or origin/master
+            if let Ok(sym) =
+                run_git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], Some(repo_dir))
+            {
+                sym
+            } else if run_git(&["rev-parse", "--verify", "origin/main"], Some(repo_dir)).is_ok() {
+                "origin/main".to_string()
+            } else if run_git(&["rev-parse", "--verify", "origin/master"], Some(repo_dir)).is_ok() {
+                "origin/master".to_string()
+            } else {
+                "HEAD".to_string()
+            }
+        }
+    };
+
+    run_git(&["checkout", "--quiet", "--detach", &target_ref], Some(repo_dir))?;
+    head_commit(repo_dir)
+}
+
+pub fn remote_head_commit(repo_url: &str, git_ref: Option<&str>) -> Result<String> {
+    let ref_spec = git_ref.unwrap_or("HEAD");
+    let out = run_git(&["ls-remote", repo_url, ref_spec], None)?;
+    let sha = out
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .with_context(|| format!("No remote ref '{ref_spec}' found at {repo_url}"))?;
+    Ok(sha.to_string())
+}

@@ -1,0 +1,14 @@
+pub mod claude_plugins;
+pub mod cli;
+pub mod config;
+pub mod discovery;
+pub mod frontmatter;
+pub mod git;
+pub mod hash;
+pub mod lock;
+pub mod output;
+pub mod paths;
+pub mod state;
+pub mod status;
+pub mod sync;
+pub mod translate;
