@@ -344,7 +344,10 @@ pub fn build_status(
         disk_skills.sort();
         disk_skills.dedup();
         for name in disk_skills {
-            if !known_items.contains(&(ArtifactKind::Skill, name.clone())) {
+            if !known_items.contains(&(ArtifactKind::Skill, name.clone()))
+                && !(target.command_is_skill()
+                    && known_items.contains(&(ArtifactKind::Command, name.clone())))
+            {
                 skills.push(name.clone());
                 unmanaged_index
                     .entry((ArtifactKind::Skill, name))
@@ -354,7 +357,10 @@ pub fn build_status(
         }
 
         let mut commands = Vec::new();
-        if let Some(cmd_dir) = paths.target_commands_dir(target) {
+        let cmd_dir = paths
+            .target_commands_dir(target)
+            .or_else(|| paths.legacy_commands_dir(target));
+        if let Some(cmd_dir) = cmd_dir {
             let ext = if target == Target::Gemini { "toml" } else { "md" };
             for name in list_disk_commands(&cmd_dir, ext) {
                 if !known_items.contains(&(ArtifactKind::Command, name.clone())) {

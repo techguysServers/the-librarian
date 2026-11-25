@@ -20,7 +20,9 @@ use crate::config::{ArtifactKind, Config, Target};
 use crate::inventory::{SkillInfo, estimate_tokens};
 use crate::lock::Lockfile;
 use crate::paths::{LibrarianPaths, RuleDest};
-use crate::readers::{CODEX_PROMPTS_DOC, CODEX_SKILLS_DOC, CURSOR_RULES_FORUM, TOOLS, first_wins};
+use crate::readers::{
+    CODEX_PROMPTS_DOC, CODEX_SKILLS_DOC, CURSOR_RULES_FORUM, CURSOR_SKILLS_DOC, TOOLS, first_wins,
+};
 use crate::refs::{RefContext, find_refs, is_translatable};
 use crate::state::MachineState;
 use crate::stats::visible_skills;
@@ -250,12 +252,14 @@ pub fn run_doctor(
                     Some("delete the copy you do not want, so edits land where the CLI reads".into()));
             }
         }
-        let chars: usize = where_seen
+        let active: Vec<(&str, &SkillInfo)> = where_seen
             .values()
             .flat_map(|copies| if dedupe { &copies[..1] } else { &copies[..] })
-            .map(|(_, s)| s.listing_chars())
-            .sum();
-        let listed: usize = where_seen.values().map(|c| if dedupe { 1 } else { c.len() }).sum();
+            .copied()
+            .filter(|(_, s)| !s.disable_model_invocation)
+            .collect();
+        let chars: usize = active.iter().map(|(_, s)| s.listing_chars()).sum();
+        let listed = active.len();
         let tokens = estimate_tokens(chars);
         let (severity, hint) = if tool == Target::Claude {
             (Severity::Info, Some(format!(
@@ -292,6 +296,24 @@ pub fn run_doctor(
         out.push(Severity::Info, "codex.prompts-deprecated", "~/.codex/prompts", Some(Target::Codex),
             format!("{codex_commands} command(s) are installed as Codex custom prompts, which Codex has deprecated in favor of skills; recent versions may not load them"),
             Some(CODEX_PROMPTS_DOC.into()));
+    }
+
+    // Cursor: commands moved from ~/.cursor/commands/*.md to ~/.cursor/skills/<name>/SKILL.md
+    if let Some(legacy) = paths.legacy_commands_dir(Target::Cursor) {
+        let mut left: Vec<String> = fs::read_dir(&legacy)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x == "md"))
+            .filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string()))
+            .filter(|s| !s.starts_with('.'))
+            .collect();
+        left.sort();
+        if !left.is_empty() {
+            out.push(Severity::Info, "cursor.legacy-commands", "~/.cursor/commands", Some(Target::Cursor),
+                format!("{} command(s) still in ~/.cursor/commands ({}); Cursor and T3 Code prefer skills in ~/.cursor/skills with disable-model-invocation: true", left.len(), left.join(", ")),
+                Some(format!("`librarian adopt <names...> --kind command --from cursor` moves them into your personal source and installs them as Cursor skills (or run `librarian sync` for managed ones). {CURSOR_SKILLS_DOC}")));
+        }
     }
 
     // Install state (drift, conflicts, plugin lag)

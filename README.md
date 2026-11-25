@@ -146,7 +146,7 @@ All installs are real copies, never symlinks.
 | Target | Skills | Commands | Rules |
 |---|---|---|---|
 | `claude` | `~/.claude/skills/<name>/` | `~/.claude/commands/<name>.md` | `~/.claude/rules/<name>.md` |
-| `cursor` | `~/.cursor/skills/<name>/` | `~/.cursor/commands/<name>.md` | none: `librarian rules` prints them for Settings > Rules > User Rules |
+| `cursor` | `~/.cursor/skills/<name>/` | `~/.cursor/skills/<name>/SKILL.md` (`disable-model-invocation: true`) | none: `librarian rules` prints them for Settings > Rules > User Rules |
 | `codex` | `~/.agents/skills/<name>/` (shared with `agents`) | `~/.codex/prompts/<name>.md` (deprecated by Codex) | managed block in `~/.codex/AGENTS.md` |
 | `gemini` | `~/.gemini/skills/<name>/` | `~/.gemini/commands/<name>.toml` | managed block in `~/.gemini/GEMINI.md` |
 | `agents` | `~/.agents/skills/<name>/` | none | none |

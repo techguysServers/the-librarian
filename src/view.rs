@@ -124,8 +124,13 @@ fn find_on_disk(paths: &LibrarianPaths, kind: ArtifactKind, name: &str) -> Optio
             .find(|p| p.join("SKILL.md").is_file()),
         ArtifactKind::Command => [Target::Claude, Target::Cursor, Target::Codex]
             .iter()
-            .filter_map(|t| paths.command_install_path(*t, name))
-            .find(|p| p.is_file()),
+            .filter_map(|t| {
+                paths
+                    .command_install_path(*t, name)
+                    .filter(|p| p.is_file())
+                    .or_else(|| paths.legacy_command_path(*t, name).filter(|p| p.is_file()))
+            })
+            .next(),
         ArtifactKind::Rule => paths
             .target_rules_dir(Target::Claude)
             .map(|d| d.join(format!("{name}.md")))

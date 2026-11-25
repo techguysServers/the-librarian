@@ -327,6 +327,13 @@ pub fn build_stats(paths: &LibrarianPaths, lock: &Lockfile, days: u32) -> Result
                 .map(move |a| (a.name.clone(), src.clone()))
         })
         .collect();
+    let managed_commands: BTreeSet<String> = lock
+        .sources
+        .values()
+        .flat_map(|l| l.artifacts.iter())
+        .filter(|a| a.kind == ArtifactKind::Command)
+        .map(|a| a.name.clone())
+        .collect();
 
     let mut tools = Vec::new();
     let mut by_name: BTreeMap<String, SkillStat> = BTreeMap::new();
@@ -338,6 +345,12 @@ pub fn build_stats(paths: &LibrarianPaths, lock: &Lockfile, days: u32) -> Result
         let mut listed = 0;
         let dedupe = first_wins(*tool);
         for (label, info, confidence) in list {
+            if tool.command_is_skill()
+                && managed_commands.contains(&info.name)
+                && !managed.contains_key(&info.name)
+            {
+                continue;
+            }
             match roots.iter_mut().find(|r| &r.0 == label) {
                 Some(r) => r.1 += 1,
                 None => roots.push((label.clone(), 1, *confidence)),
@@ -346,7 +359,7 @@ pub fn build_stats(paths: &LibrarianPaths, lock: &Lockfile, days: u32) -> Result
             if !first {
                 duplicates.insert(info.name.clone());
             }
-            if first || !dedupe {
+            if (first || !dedupe) && !info.disable_model_invocation {
                 chars += info.listing_chars();
                 listed += 1;
             }
@@ -470,12 +483,15 @@ fn known_command_names(paths: &LibrarianPaths, lock: &Lockfile, plugins: &Claude
             .map(|(_, n)| n.clone()),
     );
     for target in Target::ALL {
-        if let Some(dir) = paths.target_commands_dir(target)
-            && let Ok(entries) = fs::read_dir(dir)
+        for dir in [paths.target_commands_dir(target), paths.legacy_commands_dir(target)]
+            .into_iter()
+            .flatten()
         {
-            for e in entries.flatten() {
-                if let Some(stem) = e.path().file_stem() {
-                    out.insert(stem.to_string_lossy().to_string());
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    if let Some(stem) = e.path().file_stem() {
+                        out.insert(stem.to_string_lossy().to_string());
+                    }
                 }
             }
         }

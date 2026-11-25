@@ -275,3 +275,91 @@ fn plugin_differences_say_which_side_is_newer() {
     assert_eq!(row.plugin_newer, Some(false));
     assert_eq!(row.cells[&Target::Claude].detail.as_deref(), Some("older: 1.0.0 vs 1.1.0"));
 }
+
+#[test]
+fn cursor_commands_install_as_manual_skills_and_migrate_legacy_commands() {
+    use the_librarian::doctor::run_doctor;
+    use the_librarian::hash::hash_file;
+    use the_librarian::state::InstalledRecord;
+    use the_librarian::stats::build_stats;
+
+    let repo = tempdir().unwrap();
+    create_marketplace(repo.path());
+    let home = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(home.path());
+    let config = config_for(&repo.path().to_string_lossy(), vec![Target::Cursor]);
+    let mut lock = Lockfile::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+
+    // Seed a legacy ~/.cursor/commands/review.md recorded in state (prior version install)
+    // plus an unmanaged ~/.cursor/commands/mine.md that must not be touched.
+    let legacy = home.path().join(".cursor/commands/review.md");
+    write(&legacy, "---\ndescription: \"Review.\"\n---\nRun grilling.\n");
+    let unmanaged = home.path().join(".cursor/commands/mine.md");
+    write(&unmanaged, "---\ndescription: \"Mine.\"\n---\nKeep me.\n");
+
+    let mut state = MachineState::default();
+    let art = lock.sources["tg"]
+        .artifacts
+        .iter()
+        .find(|a| a.kind == ArtifactKind::Command && a.name == "review")
+        .unwrap();
+    state.upsert(InstalledRecord {
+        target: Target::Cursor,
+        kind: ArtifactKind::Command,
+        name: "review".into(),
+        source: "tg".into(),
+        plugin: Some("engineering".into()),
+        commit: lock.sources["tg"].commit.clone(),
+        version: None,
+        source_hash: art.source_hash.clone(),
+        installed_hash: hash_file(&legacy).unwrap(),
+        synced_at: chrono::Utc::now(),
+    });
+
+    run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+
+    // Migrated to ~/.cursor/skills/review/SKILL.md with disable-model-invocation: true
+    let migrated = home.path().join(".cursor/skills/review/SKILL.md");
+    assert!(migrated.is_file());
+    let content = fs::read_to_string(&migrated).unwrap();
+    assert!(content.contains("name: review\n"), "{content}");
+    assert!(content.contains("disable-model-invocation: true\n"), "{content}");
+    assert!(!legacy.exists(), "untouched legacy ~/.cursor/commands/review.md is removed");
+    assert!(unmanaged.is_file(), "unmanaged legacy command is preserved");
+
+    // Status is clean and does not misclassify `review` as an unmanaged skill
+    let st = build_status(&paths, &config, &lock, &state, false, false).unwrap();
+    assert!(st.problems().is_empty(), "{:?}", st.problems());
+    let review_row = st
+        .rows
+        .iter()
+        .find(|r| r.kind == ArtifactKind::Command && r.name == "review")
+        .unwrap();
+    assert_eq!(review_row.cells[&Target::Cursor].state, the_librarian::status::CellState::Synced);
+    let cursor_unmanaged = st.unmanaged.iter().find(|u| u.target == Target::Cursor);
+    assert!(
+        cursor_unmanaged.is_none_or(|u| !u.skills.contains(&"review".to_string())),
+        "migrated command must not show up as an unmanaged skill"
+    );
+    assert!(
+        cursor_unmanaged.is_some_and(|u| u.commands.contains(&"mine".to_string())),
+        "unmanaged ~/.cursor/commands/mine.md stays visible"
+    );
+
+    // Stats does not count `review` as a skill or add listing context cost for it
+    let stats = build_stats(&paths, &lock, 30).unwrap();
+    assert!(!stats.skills.iter().any(|s| s.name == "review"));
+
+    // Doctor flags the remaining unmanaged ~/.cursor/commands/mine.md as legacy
+    let doc = run_doctor(&paths, &config, &lock, &state, false).unwrap();
+    assert!(
+        doc.findings.iter().any(|f| f.code == "cursor.legacy-commands" && f.message.contains("mine")),
+        "{:?}",
+        doc.findings
+    );
+
+    // Second sync is a no-op
+    let again = run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert_eq!(again.count(SyncActionKind::UpToDate), again.actions.len());
+}

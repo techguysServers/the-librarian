@@ -199,6 +199,29 @@ pub fn plan_desired<'a>(
                         source.name
                     );
                 }
+                if key_target.command_is_skill()
+                    && matches!(artifact.kind, ArtifactKind::Skill | ArtifactKind::Command)
+                {
+                    let other_kind = if artifact.kind == ArtifactKind::Skill {
+                        ArtifactKind::Command
+                    } else {
+                        ArtifactKind::Skill
+                    };
+                    if let Some(existing) =
+                        items.get(&(key_target, other_kind, artifact.name.clone()))
+                    {
+                        bail!(
+                            "Name collision on {target}: {} '{}' from '{}' and {} '{}' from '{}' both install to {}.",
+                            existing.artifact.kind,
+                            artifact.name,
+                            existing.source_name,
+                            artifact.kind,
+                            artifact.name,
+                            source.name,
+                            paths.skill_install_path(key_target, &artifact.name).display()
+                        );
+                    }
+                }
                 items.insert(
                     key,
                     DesiredItem {
@@ -421,13 +444,22 @@ fn sync_one(
             Payload::Dir(render_skill_dir(&src, ctx)?),
             Some(item.artifact.source_hash.as_str()),
         ),
-        ArtifactKind::Command => (
-            paths
+        ArtifactKind::Command => {
+            let dest = paths
                 .command_install_path(target, name)
-                .with_context(|| format!("Target {target} does not support commands"))?,
-            Payload::File(translate_command(&read(&src)?, ctx, target)?),
-            None,
-        ),
+                .with_context(|| format!("Target {target} does not support commands"))?;
+            let rendered = translate_command(name, &read(&src)?, ctx, target)?;
+            let payload = if target.command_is_skill() {
+                Payload::Dir(vec![RenderedFile {
+                    rel: "SKILL.md".to_string(),
+                    bytes: rendered.into_bytes(),
+                    mode: None,
+                }])
+            } else {
+                Payload::File(rendered)
+            };
+            (dest, payload, None)
+        }
         ArtifactKind::Rule => (
             paths
                 .artifact_path(target, kind, name)
@@ -475,6 +507,20 @@ fn sync_one(
     if !opts.dry_run {
         if write {
             payload.write(&dest)?;
+        }
+        // Clean up legacy command file (e.g. ~/.cursor/commands/<name>.md) once migrated to a skill,
+        // as long as the old file was untouched since we wrote it (or --force was passed).
+        if kind == ArtifactKind::Command
+            && (write || record)
+            && let Some(legacy) = paths.legacy_command_path(target, name)
+            && fs::symlink_metadata(&legacy).is_ok()
+        {
+            let matches_old = rec.as_ref().is_some_and(|r| {
+                installed_hash(&legacy).as_deref() == Some(r.installed_hash.as_str())
+            });
+            if matches_old || opts.force {
+                remove_path(&legacy)?;
+            }
         }
         if record {
             state.upsert(InstalledRecord {
@@ -657,8 +703,16 @@ fn prune(
         .collect();
 
     for rec in stale {
-        let dest = paths.record_path(rec.target, rec.kind, &rec.name);
-        let Some(dest) = dest.filter(|d| fs::symlink_metadata(d).is_ok()) else {
+        let dest = paths
+            .record_path(rec.target, rec.kind, &rec.name)
+            .filter(|d| fs::symlink_metadata(d).is_ok())
+            .or_else(|| {
+                (rec.kind == ArtifactKind::Command)
+                    .then(|| paths.legacy_command_path(rec.target, &rec.name))
+                    .flatten()
+                    .filter(|d| fs::symlink_metadata(d).is_ok())
+            });
+        let Some(dest) = dest else {
             if !opts.dry_run {
                 state.remove(rec.target, rec.kind, &rec.name);
             }

@@ -164,12 +164,14 @@ fn end_to_end_marketplace_sync_status_drift_update_and_prune() {
     let cursor_cmd = fs::read_to_string(
         paths
             .command_install_path(Target::Cursor, "build")
-            .unwrap(),
+            .unwrap()
+            .join("SKILL.md"),
     )
     .unwrap();
     assert!(!cursor_cmd.contains("engineering:grilling"));
+    assert!(cursor_cmd.contains("name: build\n"));
+    assert!(cursor_cmd.contains("disable-model-invocation: true\n"));
     assert!(cursor_cmd.contains("Use grilling for $ARGUMENTS."));
-    assert!(!cursor_cmd.contains("disable-model-invocation"));
 
     let gemini_cmd = fs::read_to_string(
         paths

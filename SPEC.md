@@ -29,7 +29,7 @@ All installs use real file copies (never symlinks) so `cursor-agent` and all CLI
 | Target | Skills Dir | Commands Dir | Rules | Command Translation |
 |---|---|---|---|---|
 | `claude` | `~/.claude/skills/<name>/` | `~/.claude/commands/<name>.md` | `~/.claude/rules/<name>.md` (only `paths` frontmatter kept) | Keep frontmatter |
-| `cursor` | `~/.cursor/skills/<name>/` | `~/.cursor/commands/<name>.md` | Manual: Cursor has no global rules file; `librarian rules` prints them for Settings > Rules | Strip Claude-only frontmatter |
+| `cursor` | `~/.cursor/skills/<name>/` | `~/.cursor/skills/<name>/SKILL.md` | Manual: Cursor has no global rules file; `librarian rules` prints them for Settings > Rules | Manual-only skill (`name`, `description`, `disable-model-invocation: true`) |
 | `codex` | `~/.agents/skills/<name>/` (shared with `agents`) | `~/.codex/prompts/<name>.md` (deprecated by Codex) | Managed block in `~/.codex/AGENTS.md` | Strip Claude-only frontmatter |
 | `gemini` | `~/.gemini/skills/<name>/` | `~/.gemini/commands/<name>.toml` | Managed block in `~/.gemini/GEMINI.md` | Convert `.md` -> `.toml`, `$ARGUMENTS` -> `{{args}}` |
 | `agents` | `~/.agents/skills/<name>/` | None | None | N/A |

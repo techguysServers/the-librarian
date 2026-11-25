@@ -17,6 +17,7 @@ pub struct SkillInfo {
     pub declared_name: Option<String>,
     pub description: Option<String>,
     pub when_to_use: Option<String>,
+    pub disable_model_invocation: bool,
     pub has_frontmatter: bool,
     pub yaml_valid: bool,
     /// Lines and words of SKILL.md (loaded whenever the skill triggers).
@@ -52,6 +53,7 @@ impl SkillInfo {
             declared_name: parsed.frontmatter.name,
             description: parsed.frontmatter.description,
             when_to_use: parsed.frontmatter.when_to_use,
+            disable_model_invocation: parsed.frontmatter.disable_model_invocation,
             has_frontmatter: parsed.has_frontmatter,
             yaml_valid: parsed.yaml_valid,
             lines: content.lines().count(),
@@ -63,8 +65,12 @@ impl SkillInfo {
     }
 
     /// Characters a CLI puts in its skill listing for this skill: name, description and
-    /// Claude Code's `when_to_use`. This is the always-loaded cost.
+    /// Claude Code's `when_to_use`. This is the always-loaded cost (0 when
+    /// `disable-model-invocation: true` hides the skill until explicitly invoked).
     pub fn listing_chars(&self) -> usize {
+        if self.disable_model_invocation {
+            return 0;
+        }
         self.name.chars().count()
             + self.description.as_deref().map_or(0, |d| d.chars().count())
             + self.when_to_use.as_deref().map_or(0, |d| d.chars().count())

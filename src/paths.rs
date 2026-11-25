@@ -114,11 +114,25 @@ impl LibrarianPaths {
     pub fn target_commands_dir(&self, target: Target) -> Option<PathBuf> {
         match target {
             Target::Claude => Some(self.home_dir.join(".claude").join("commands")),
-            Target::Cursor => Some(self.home_dir.join(".cursor").join("commands")),
+            // Cursor commands install as manual-only skills under ~/.cursor/skills/<name>/SKILL.md.
+            Target::Cursor => None,
             Target::Codex => Some(self.home_dir.join(".codex").join("prompts")),
             Target::Gemini => Some(self.home_dir.join(".gemini").join("commands")),
             Target::Agents => None,
         }
+    }
+
+    /// Where earlier versions installed this target's commands (Cursor: `~/.cursor/commands`).
+    pub fn legacy_commands_dir(&self, target: Target) -> Option<PathBuf> {
+        match target {
+            Target::Cursor => Some(self.home_dir.join(".cursor").join("commands")),
+            _ => None,
+        }
+    }
+
+    pub fn legacy_command_path(&self, target: Target, name: &str) -> Option<PathBuf> {
+        self.legacy_commands_dir(target)
+            .map(|d| d.join(format!("{name}.md")))
     }
 
     /// Where earlier versions installed this target's skills (Codex: `~/.codex/skills`).
@@ -195,11 +209,14 @@ impl LibrarianPaths {
     }
 
     pub fn command_install_path(&self, target: Target, name: &str) -> Option<PathBuf> {
+        if target.command_is_skill() {
+            return Some(self.skill_install_path(target, name));
+        }
         let dir = self.target_commands_dir(target)?;
         let ext = match target {
             Target::Gemini => "toml",
-            Target::Claude | Target::Cursor | Target::Codex => "md",
-            Target::Agents => return None,
+            Target::Claude | Target::Codex => "md",
+            Target::Cursor | Target::Agents => return None,
         };
         Some(dir.join(format!("{name}.{ext}")))
     }

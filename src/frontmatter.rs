@@ -7,6 +7,7 @@ pub struct Frontmatter {
     /// Claude Code's optional companion to `description`; both count toward its listing cap.
     pub when_to_use: Option<String>,
     pub argument_hint: Option<String>,
+    pub disable_model_invocation: bool,
     pub version: Option<String>,
     /// Path scoping for rules (`paths` in Claude Code, `globs` in Cursor).
     pub paths: Vec<String>,
@@ -91,6 +92,14 @@ fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn bool_flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "on"),
+        _ => false,
+    }
+}
+
 fn from_value(value: &Value) -> Frontmatter {
     let version = scalar(value.get("metadata").and_then(|m| m.get("version")))
         .or_else(|| scalar(value.get("version")));
@@ -103,6 +112,7 @@ fn from_value(value: &Value) -> Frontmatter {
         description: scalar(value.get("description")),
         when_to_use: scalar(value.get("when_to_use")),
         argument_hint: scalar(value.get("argument-hint")),
+        disable_model_invocation: bool_flag(value.get("disable-model-invocation")),
         version,
         paths,
     }
@@ -137,6 +147,9 @@ fn parse_lines(yaml: &str) -> Frontmatter {
                     "description" => fm.description = Some(v),
                     "when_to_use" => fm.when_to_use = Some(v),
                     "argument-hint" => fm.argument_hint = Some(v),
+                    "disable-model-invocation" => {
+                        fm.disable_model_invocation = matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on");
+                    }
                     "version" if fm.version.is_none() => fm.version = Some(v),
                     "paths" | "globs" if fm.paths.is_empty() => fm.paths = split_list(&v),
                     _ => {}

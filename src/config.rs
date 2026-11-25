@@ -43,6 +43,12 @@ impl Target {
         }
     }
 
+    /// True when this target installs slash commands as manual-only skills
+    /// (`<skills_dir>/<name>/SKILL.md` with `disable-model-invocation: true`).
+    pub fn command_is_skill(self) -> bool {
+        matches!(self, Target::Cursor)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Target::Claude => "claude",

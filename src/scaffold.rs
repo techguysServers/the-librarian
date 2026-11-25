@@ -178,9 +178,13 @@ pub fn find_candidates(
                     if target == Target::Gemini {
                         continue;
                     }
-                    match paths.command_install_path(target, name) {
-                        Some(p) if p.is_file() => p,
-                        _ => continue,
+                    let candidate = paths
+                        .command_install_path(target, name)
+                        .filter(|p| p.is_file())
+                        .or_else(|| paths.legacy_command_path(target, name).filter(|p| p.is_file()));
+                    match candidate {
+                        Some(p) => p,
+                        None => continue,
                     }
                 }
                 ArtifactKind::Rule => {

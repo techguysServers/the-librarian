@@ -35,6 +35,7 @@ pub struct SkillRoot {
 pub const TOOLS: [Target; 4] = [Target::Claude, Target::Cursor, Target::Codex, Target::Gemini];
 
 pub const CLAUDE_SKILLS_DOC: &str = "https://code.claude.com/docs/en/skills";
+pub const CURSOR_SKILLS_DOC: &str = "https://cursor.com/docs/skills";
 pub const CURSOR_RULES_FORUM: &str =
     "https://forum.cursor.com/t/user-rules-are-not-recognized-from-folder-cursor-rules/144739";
 pub const CODEX_SKILLS_DOC: &str = "https://developers.openai.com/codex/skills";

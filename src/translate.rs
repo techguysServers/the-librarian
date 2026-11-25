@@ -20,11 +20,30 @@ struct GeminiCommand {
 ///
 /// Every target gets plugin references flattened (`/engineering:review` -> `/review`) because the
 /// Librarian installs commands without a plugin namespace, Claude included.
-pub fn translate_command(raw_md: &str, ctx: &RefContext, target: Target) -> Result<String> {
+/// For Cursor, commands become manual-only skills (`~/.cursor/skills/<name>/SKILL.md` with
+/// `disable-model-invocation: true`), matching Cursor's `/migrate-to-skills` format so they work
+/// across Cursor IDE, Cursor CLI, Cloud Agents, and T3 Code.
+pub fn translate_command(name: &str, raw_md: &str, ctx: &RefContext, target: Target) -> Result<String> {
     let rewritten = rewrite_refs(raw_md, ctx);
     match target {
         Target::Claude | Target::Agents => Ok(rewritten),
-        Target::Cursor | Target::Codex => {
+        Target::Cursor => {
+            let parsed = parse_markdown(&rewritten);
+            let mut out = String::new();
+            out.push_str("---\n");
+            out.push_str(&format!("name: {name}\n"));
+            if let Some(desc) = &parsed.frontmatter.description {
+                out.push_str(&format!("description: {}\n", yaml_quote(desc)));
+            }
+            out.push_str("disable-model-invocation: true\n");
+            out.push_str("---\n\n");
+            out.push_str(parsed.body.trim_start_matches('\n'));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            Ok(out)
+        }
+        Target::Codex => {
             let parsed = parse_markdown(&rewritten);
             let mut out = String::new();
             let fm = &parsed.frontmatter;
@@ -160,16 +179,27 @@ disable-model-invocation: true
 
 Use engineering:grilling on $ARGUMENTS.
 "#;
-        let out = translate_command(raw, &ctx(), Target::Gemini).unwrap();
+        let out = translate_command("build", raw, &ctx(), Target::Gemini).unwrap();
         let parsed: toml::Value = toml::from_str(&out).unwrap();
         assert_eq!(parsed["description"].as_str(), Some("Build: implement task"));
         assert!(parsed["prompt"].as_str().unwrap().contains("Use grilling on {{args}}."));
     }
 
     #[test]
-    fn translates_command_for_cursor_stripping_disable_model_invocation() {
+    fn translates_command_for_cursor_as_manual_skill() {
+        let raw = "---\ndescription: \"Plan phase\"\nargument-hint: \"[spec]\"\ndisable-model-invocation: true\n---\n\nUse engineering:grilling.\n";
+        let out = translate_command("plan", raw, &ctx(), Target::Cursor).unwrap();
+        assert!(out.contains("name: plan\n"));
+        assert!(out.contains("description: \"Plan phase\"\n"));
+        assert!(out.contains("disable-model-invocation: true\n"));
+        assert!(!out.contains("argument-hint"));
+        assert!(out.contains("Use grilling."));
+    }
+
+    #[test]
+    fn translates_command_for_codex_stripping_disable_model_invocation() {
         let raw = "---\ndescription: \"Plan phase\"\ndisable-model-invocation: true\n---\n\nUse engineering:grilling.\n";
-        let out = translate_command(raw, &ctx(), Target::Cursor).unwrap();
+        let out = translate_command("plan", raw, &ctx(), Target::Codex).unwrap();
         assert!(!out.contains("disable-model-invocation"));
         assert!(out.contains("description: \"Plan phase\""));
         assert!(out.contains("Use grilling."));
@@ -178,7 +208,7 @@ Use engineering:grilling on $ARGUMENTS.
     #[test]
     fn claude_commands_keep_frontmatter_but_flatten_refs() {
         let raw = "---\ndisable-model-invocation: true\n---\nThen run /engineering:review.\n";
-        let out = translate_command(raw, &ctx(), Target::Claude).unwrap();
+        let out = translate_command("review", raw, &ctx(), Target::Claude).unwrap();
         assert!(out.contains("disable-model-invocation: true"));
         assert!(out.contains("Then run /review."));
     }
