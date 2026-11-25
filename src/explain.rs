@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use crate::claude_plugins::ClaudePluginIndex;
 use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, Target};
 use crate::doctor::artifact_texts;
-use crate::flow::find_flows;
 use crate::hash::short_hash;
 use crate::inventory::{SkillInfo, estimate_tokens};
 use crate::lock::Lockfile;
@@ -53,7 +52,7 @@ pub struct Explanation {
     pub source_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The item's page online (GitHub at the locked commit, or the source's `web` template).
+    /// The item's page online (GitHub or GitLab, at the locked commit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,10 +63,6 @@ pub struct Explanation {
     /// References to names no source provides.
     pub unknown_references: Vec<String>,
     pub referenced_by: Vec<String>,
-    /// From flow.yaml: which commands load this skill, and when.
-    pub loaded_by: Vec<(String, Option<String>)>,
-    /// From flow.yaml: which skills this command loads, and when.
-    pub loads: Vec<(String, Option<String>)>,
     pub usage_days: u32,
     pub usage: BTreeMap<Target, UseCount>,
 }
@@ -135,19 +130,6 @@ pub fn explain(
         }
     }
 
-    let mut loaded_by = Vec::new();
-    let mut loads = Vec::new();
-    for flow in find_flows(&dir) {
-        if art.kind == ArtifactKind::Skill {
-            loaded_by.extend(flow.loaded_by(&art.name));
-        }
-        if art.kind == ArtifactKind::Command
-            && let Some(node) = flow.loads_of(&art.name)
-        {
-            loads.extend(node.loads.iter().map(|l| (l.skill.clone(), l.when.clone())));
-        }
-    }
-
     let installs = status
         .rows
         .iter()
@@ -184,17 +166,46 @@ pub fn explain(
         commit: (locked.commit != LOCAL_COMMIT).then(|| short_hash(&locked.commit).to_string()),
         source_path: Some(source_path),
         description,
-        web_url: crate::view::web_url(src, &locked.commit, art),
+        web_url: (!src.is_local()).then(|| blob_url(&src.repo, &locked.commit, &main_file_rel(art))).flatten(),
         size: info.as_ref().map(size_of),
         installs,
         references: references.into_iter().collect(),
         unknown_references: unknown.into_iter().collect(),
         referenced_by: referenced_by.into_iter().collect(),
-        loaded_by,
-        loads,
         usage_days: days,
         usage: usage.get(&(art.kind, art.name.clone())).cloned().unwrap_or_default(),
     })
+}
+
+/// Path of the item's main file inside its source (`SKILL.md` for skills).
+fn main_file_rel(art: &crate::lock::LockedArtifact) -> String {
+    match art.kind {
+        ArtifactKind::Skill if art.rel_path == "." => "SKILL.md".to_string(),
+        ArtifactKind::Skill => format!("{}/SKILL.md", art.rel_path),
+        _ => art.rel_path.clone(),
+    }
+}
+
+/// `https://github.com/o/r/blob/<commit>/<rel>` (or GitLab's `/-/blob/`) from any clone URL form.
+pub fn blob_url(repo: &str, commit: &str, rel: &str) -> Option<String> {
+    let r = repo.trim().trim_end_matches('/').trim_end_matches(".git");
+    let (host, path) = if let Some(rest) = r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")) {
+        rest.split_once('/')?
+    } else if let Some(rest) = r.strip_prefix("ssh://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, h)| h);
+        rest.split_once('/')?
+    } else {
+        r.strip_prefix("git@")?.split_once(':')?
+    };
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    let rel = rel.replace(' ', "%20");
+    if host == "github.com" {
+        Some(format!("https://github.com/{path}/blob/{commit}/{rel}"))
+    } else if host == "gitlab.com" || host.starts_with("gitlab.") {
+        Some(format!("https://{host}/{path}/-/blob/{commit}/{rel}"))
+    } else {
+        None
+    }
 }
 
 fn size_of(info: &SkillInfo) -> Size {
@@ -281,8 +292,6 @@ fn explain_unmanaged(
         references: Vec::new(),
         unknown_references: Vec::new(),
         referenced_by: Vec::new(),
-        loaded_by: Vec::new(),
-        loads: Vec::new(),
         usage_days: days,
         usage: usage.get(&(kind, name.to_string())).cloned().unwrap_or_default(),
     })

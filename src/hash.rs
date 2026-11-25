@@ -6,8 +6,28 @@ use walkdir::WalkDir;
 
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
+    hasher.update(normalize_eol(bytes).as_ref());
     hex::encode(hasher.finalize())
+}
+
+/// Text with Windows line endings hashes like the same text with `\n` endings, so a checkout
+/// made with `core.autocrlf=true` (Git for Windows' default) does not look changed or drifted.
+/// Files containing a NUL byte are treated as binary and hashed as they are.
+pub fn normalize_eol(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if bytes.contains(&0) || !bytes.windows(2).any(|w| w == b"\r\n") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -28,7 +48,7 @@ where
     for (rel, bytes) in sorted {
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
-        hasher.update(bytes);
+        hasher.update(normalize_eol(bytes).as_ref());
         hasher.update([0u8]);
     }
     hex::encode(hasher.finalize())
@@ -103,6 +123,17 @@ mod tests {
         fs::create_dir_all(b.path().join("sub")).unwrap();
         fs::write(b.path().join("sub/ref.md"), "world").unwrap();
 
+        assert_eq!(hash_dir(a.path()).unwrap(), hash_dir(b.path()).unwrap());
+    }
+
+    #[test]
+    fn crlf_text_hashes_like_lf_but_binary_does_not() {
+        assert_eq!(hash_bytes(b"---\r\nname: x\r\n---\r\n"), hash_bytes(b"---\nname: x\n---\n"));
+        assert_ne!(hash_bytes(b"\0a\r\n"), hash_bytes(b"\0a\n"));
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        fs::write(a.path().join("SKILL.md"), "a\r\nb\r\n").unwrap();
+        fs::write(b.path().join("SKILL.md"), "a\nb\n").unwrap();
         assert_eq!(hash_dir(a.path()).unwrap(), hash_dir(b.path()).unwrap());
     }
 }

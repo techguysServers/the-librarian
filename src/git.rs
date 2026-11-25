@@ -24,6 +24,21 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Run git in `dir` (no terminal prompts) and return its trimmed stdout.
+pub fn run_in(dir: &Path, args: &[&str]) -> Result<String> {
+    run_git(args, Some(dir))
+}
+
+pub fn is_repo(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+/// Plain `git clone <url> <dest>` (for the config repo, which is a normal working copy).
+pub fn clone(url: &str, dest: &Path) -> Result<()> {
+    let dest_str = dest.to_str().context("Destination path is not valid UTF-8")?;
+    run_git(&["clone", "-q", url, dest_str], None).map(|_| ())
+}
+
 pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<()> {
     if dest.join(".git").exists() {
         // Keep origin URL aligned if user changed it in librarian.toml

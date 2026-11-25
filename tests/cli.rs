@@ -1,4 +1,5 @@
-//! The real binary, end to end, in a throwaway $HOME.
+//! The real binary, end to end, in a throwaway home folder (LIBRARIAN_HOME, which works on
+//! Windows too, where $HOME is ignored).
 mod common;
 
 use std::fs;
@@ -6,12 +7,17 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
-use common::write;
+use common::{commit_all, create_marketplace, git, write};
 
 fn librarian(home: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_librarian"))
         .args(args)
+        .env("LIBRARIAN_HOME", home)
         .env("HOME", home)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .env("NO_COLOR", "1")
         .env_remove("LIBRARIAN_CONFIG_DIR")
         .env_remove("LIBRARIAN_DATA_DIR")
@@ -93,40 +99,112 @@ fn new_skill_then_sync_installs_it_and_explain_finds_it() {
 }
 
 #[test]
-fn view_renders_only_the_requested_item() {
+fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let home = tempdir().unwrap();
     let h = home.path();
-    assert_eq!(librarian(h, &["init"]).0, 0);
-    assert_eq!(librarian(h, &["new", "skill", "deploy-notes", "-d", "Write deploy notes."]).0, 0);
-    let skill_dir = h.join(".config/librarian/personal/skills/deploy-notes");
-    write(
-        &skill_dir.join("SKILL.md"),
-        "---\nname: deploy-notes\ndescription: Write deploy notes.\n---\n# Deploy notes\n\nRead [the format](references/format.md).\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
-    );
-    write(&skill_dir.join("references/format.md"), "# Format\n\nBack to [the skill](../SKILL.md).\n");
-    assert_eq!(librarian(h, &["new", "skill", "other", "-d", "Other."]).0, 0);
-    assert_eq!(librarian(h, &["sync"]).0, 0);
+    let cfg = h.join(".config/librarian");
 
-    // A local source has no web page, so it is rendered: that skill and its own files only.
-    let (code, out, err) = librarian(h, &["view", "deploy-notes", "--print"]);
-    assert_eq!(code, 0, "{err}");
-    let page = std::path::PathBuf::from(out.trim());
-    let view_dir = page.parent().unwrap().to_path_buf();
-    let html = fs::read_to_string(&page).unwrap();
-    assert!(html.contains("<h1>deploy-notes</h1>"));
-    assert!(html.contains("<table>"), "markdown tables are rendered");
-    assert!(html.contains("href=\"references/format.html\""), "{html}");
-    let reference = fs::read_to_string(view_dir.join("references/format.html")).unwrap();
-    assert!(reference.contains("href=\"../index.html\""), "{reference}");
-    let pages = walkdir::WalkDir::new(&view_dir).into_iter().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "html")).count();
-    assert_eq!(pages, 2, "SKILL.md and its one reference file, nothing else");
+    // init: git repo, LF attributes, and this clone's `librarian` skill installed.
+    let (code, out, err) = librarian(h, &["init"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(cfg.join(".git").is_dir() && cfg.join(".gitattributes").is_file());
+    assert!(h.join(".claude/skills/librarian/SKILL.md").is_file(), "{out}");
+    assert!(out.contains("librarian status --warn"), "prints the hook snippet: {out}");
 
-    // The next item replaces it: the folder never accumulates pages.
-    let (_, out, _) = librarian(h, &["view", "other", "--print"]);
-    assert_eq!(std::path::PathBuf::from(out.trim()).parent().unwrap(), view_dir);
-    assert!(!view_dir.join("references").exists());
+    let repo = tempdir().unwrap();
+    create_marketplace(repo.path());
+    let repo_arg = repo.path().to_string_lossy().to_string();
+    let (code, out, err) = librarian(h, &["add", &repo_arg, "--name", "tg", "--plugin", "engineering", "--targets", "claude,cursor"]);
+    assert_eq!(code, 0, "{out}{err}");
 
-    let (code, _, err) = librarian(h, &["view", "nope", "--print"]);
+    // Copy a team skill under a new name: frontmatter rewritten, reference files kept.
+    let (code, _, err) = librarian(h, &["new", "skill", "grilling", "--from", "tg:grilling"]);
     assert_eq!(code, 1);
-    assert!(err.contains("'nope' is not a skill"), "{err}");
+    assert!(err.contains("already provides skill 'grilling'"), "{err}");
+    let (code, out, err) = librarian(h, &["new", "skill", "grilling-mine", "--from", "tg:grilling", "--sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let copied = cfg.join("personal/skills/grilling-mine");
+    let skill_md = fs::read_to_string(copied.join("SKILL.md")).unwrap();
+    assert!(skill_md.starts_with("---\nname: grilling-mine\n"), "{skill_md}");
+    assert!(skill_md.contains("forked-from: \"tg:grilling@"), "{skill_md}");
+    assert!(copied.join("templates/ci.yml").is_file());
+    assert!(h.join(".cursor/skills/grilling-mine/SKILL.md").is_file());
+    assert!(h.join(".cursor/skills/grilling/SKILL.md").is_file(), "the original stays installed");
+
+    // The original moves on: doctor says so.
+    let doctor_codes = |h: &Path| -> Vec<String> {
+        let (_, out, _) = librarian(h, &["doctor", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v["findings"].as_array().unwrap().iter().map(|f| f["code"].as_str().unwrap().to_string()).collect()
+    };
+    assert!(!doctor_codes(h).contains(&"fork.original-changed".to_string()));
+    write(
+        &repo.path().join("plugins/engineering/skills/grilling/SKILL.md"),
+        "---\nname: grilling\ndescription: Grill the plan harder.\n---\nNew body\n",
+    );
+    commit_all(repo.path(), "grill harder");
+    assert_eq!(librarian(h, &["update"]).0, 0);
+    assert!(doctor_codes(h).contains(&"fork.original-changed".to_string()));
+
+    // An edited installed copy: sync exits 2 and doctor points at `new --from`.
+    fs::write(h.join(".cursor/skills/grilling/SKILL.md"), "edited").unwrap();
+    let (code, _, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 2, "{err}");
+    let (_, doctor, _) = librarian(h, &["doctor"]);
+    assert!(doctor.contains("librarian new skill grilling-custom --from"), "{doctor}");
+    let (code, warn, _) = librarian(h, &["status", "--warn"]);
+    assert_eq!(code, 0);
+    assert!(warn.starts_with("librarian: 1 skill problem(s): skill 'grilling' on cursor"), "{warn}");
+    assert_eq!(librarian(h, &["sync", "--force"]).0, 0);
+    let (code, warn, _) = librarian(h, &["status", "--warn"]);
+    assert_eq!((code, warn.as_str()), (0, ""));
+
+    // save: commit locally, then push once a remote is connected.
+    let (code, out, err) = librarian(h, &["save"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("No remote yet"), "{out}");
+    assert!(git(&cfg, &["log", "-1", "--format=%s"]).starts_with("librarian save: "), "default message lists the items");
+    let remote = tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let remote_arg = remote.path().to_string_lossy().to_string();
+    let (code, out, err) = librarian(h, &["init", "--remote", &remote_arg]);
+    assert_eq!(code, 0, "{out}{err}");
+    write(&copied.join("SKILL.md"), &skill_md.replace("Grill the plan.", "Grill my plan."));
+    let (code, out, err) = librarian(h, &["save", "-m", "tweak grilling-mine"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Pushed"), "{out}");
+    // Written on another machine: the clone of the-librarian lived somewhere else.
+    let mut config = the_librarian::config::Config::load(&cfg.join("librarian.toml")).unwrap();
+    config.sources.iter_mut().find(|s| s.name == "librarian").unwrap().path = Some("/elsewhere/the-librarian".into());
+    config.save(&cfg.join("librarian.toml")).unwrap();
+    commit_all(&cfg, "from another machine");
+    git(&cfg, &["push", "-q", "origin", "HEAD"]);
+
+    // A new machine: one command brings everything back.
+    let home2 = tempdir().unwrap();
+    let (code, out, err) = librarian(home2.path(), &["init", "--remote", &remote_arg]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Pointed the `librarian` skill source at this machine's clone"), "{out}");
+    let restored = fs::read_to_string(home2.path().join(".claude/skills/grilling-mine/SKILL.md")).unwrap();
+    assert!(restored.contains("Grill my plan."), "{restored}");
+    assert!(home2.path().join(".cursor/skills/grilling/SKILL.md").is_file());
+}
+
+#[test]
+fn status_warn_never_fails_a_hook() {
+    let home = tempdir().unwrap();
+    let (code, out, _) = librarian(home.path(), &["status", "--warn"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("librarian: could not check skills"), "{out}");
+}
+
+#[test]
+fn todo_description_from_the_template_is_flagged() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    assert!(!h.join(".config/librarian/.git").exists());
+    assert_eq!(librarian(h, &["new", "skill", "half-done", "--sync"]).0, 0);
+    let (_, doctor, _) = librarian(h, &["doctor"]);
+    assert!(doctor.contains("still the TODO placeholder"), "{doctor}");
 }

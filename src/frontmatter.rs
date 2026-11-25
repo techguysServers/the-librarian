@@ -9,6 +9,9 @@ pub struct Frontmatter {
     pub argument_hint: Option<String>,
     pub disable_model_invocation: bool,
     pub version: Option<String>,
+    /// `metadata.forked-from`: `<source>:<name>@<short hash>` of the item this one was copied
+    /// from with `librarian new --from`.
+    pub forked_from: Option<String>,
     /// Path scoping for rules (`paths` in Claude Code, `globs` in Cursor).
     pub paths: Vec<String>,
 }
@@ -114,6 +117,7 @@ fn from_value(value: &Value) -> Frontmatter {
         argument_hint: scalar(value.get("argument-hint")),
         disable_model_invocation: bool_flag(value.get("disable-model-invocation")),
         version,
+        forked_from: scalar(value.get("metadata").and_then(|m| m.get("forked-from"))),
         paths,
     }
 }
@@ -138,8 +142,10 @@ fn parse_lines(yaml: &str) -> Frontmatter {
                 continue;
             }
             if in_metadata && is_indented {
-                if k == "version" {
-                    fm.version = Some(v);
+                match k {
+                    "version" => fm.version = Some(v),
+                    "forked-from" => fm.forked_from = Some(v),
+                    _ => {}
                 }
             } else if !is_indented {
                 match k {

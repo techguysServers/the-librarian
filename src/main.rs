@@ -15,11 +15,11 @@ use the_librarian::config::{
 use the_librarian::doctor::{Severity, run_doctor};
 use the_librarian::frontmatter::parse_markdown;
 use the_librarian::lock::Lockfile;
-use the_librarian::paths::LibrarianPaths;
+use the_librarian::paths::{LibrarianPaths, canonicalize, looks_like_local_path};
 use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
 use the_librarian::sync::{SyncOptions, SyncReport};
-use the_librarian::{explain, git, output, scaffold, stats, status, sync, view};
+use the_librarian::{explain, git, output, scaffold, stats, status, sync};
 
 fn main() -> ExitCode {
     match run() {
@@ -36,10 +36,14 @@ fn run() -> Result<ExitCode> {
     let paths = LibrarianPaths::detect()?;
 
     match cli.command {
-        Commands::Init { force } => cmd_init(&paths, force),
-        Commands::Status { remote, all, check, quiet, json } => {
+        Commands::Init { force, remote, no_git } => cmd_init(&paths, force, remote.as_deref(), no_git),
+        Commands::Status { remote, all, check, quiet, warn, json } => {
+            if warn {
+                return Ok(cmd_status_warn(&paths, remote));
+            }
             cmd_status(&paths, remote, all, check, quiet, json)
         }
+        Commands::Save { message, no_push, json } => cmd_save(&paths, message.as_deref(), no_push, json),
         Commands::Sync { dry_run, force, json } => {
             cmd_sync(&paths, None, SyncOptions { dry_run, force }, json)
         }
@@ -57,19 +61,18 @@ fn run() -> Result<ExitCode> {
             targets,
             no_commands,
             no_rules,
-            web,
             dry_run,
             force,
             json,
         } => {
-            let source = build_source(&paths, repo, name, git_ref, local, plugins, skills, targets, !no_commands, !no_rules, web)?;
+            let source = build_source(&paths, repo, name, git_ref, local, plugins, skills, targets, !no_commands, !no_rules)?;
             cmd_add(&paths, source, SyncOptions { dry_run, force }, json)
         }
         Commands::Remove { name, dry_run, force, json } => {
             cmd_remove(&paths, &name, SyncOptions { dry_run, force }, json)
         }
-        Commands::New { kind, name, description, source, sync, json } => {
-            cmd_new(&paths, kind, &name, description.as_deref(), &source, sync, json)
+        Commands::New { kind, name, description, from, source, sync, json } => {
+            cmd_new(&paths, kind, &name, description.as_deref(), from.as_deref(), &source, sync, json)
         }
         Commands::Adopt { names, from, kind, source, dry_run, force, json } => {
             cmd_adopt(&paths, &names, from, kind, &source, SyncOptions { dry_run, force }, json)
@@ -77,7 +80,6 @@ fn run() -> Result<ExitCode> {
         Commands::Doctor { remote, strict, json } => cmd_doctor(&paths, remote, strict, json),
         Commands::Explain { name, days, json } => cmd_explain(&paths, &name, days, json),
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
-        Commands::View { name, local, print, days } => cmd_view(&paths, &name, local, print, days),
         Commands::Rules { target } => cmd_rules(&paths, target),
     }
 }
@@ -99,21 +101,125 @@ fn load_config_or_default(paths: &LibrarianPaths) -> Result<Config> {
     }
 }
 
-fn cmd_init(paths: &LibrarianPaths, force: bool) -> Result<ExitCode> {
+/// The clone `librarian` was built from (`cargo install --path .`), which holds the
+/// `librarian` skill. None when the binary was built elsewhere or the clone moved.
+fn librarian_clone() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dir.join("skills/librarian/SKILL.md").is_file().then_some(dir)
+}
+
+fn dir_is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(true)
+}
+
+/// The `librarian` source points at the clone on the machine that wrote librarian.toml. On
+/// another machine (other user name, Windows vs macOS) point it at this machine's clone.
+fn point_librarian_source_at_this_clone(paths: &LibrarianPaths) -> Result<()> {
+    let mut config = load_config(paths)?;
+    let Some(src) = config.sources.iter_mut().find(|s| s.name == "librarian" && s.is_local()) else {
+        return Ok(());
+    };
+    if paths.resolve_user_path(src.path.as_deref().unwrap_or_default()).is_dir() {
+        return Ok(());
+    }
+    match librarian_clone() {
+        Some(clone) => {
+            src.path = Some(clone.to_string_lossy().into_owned());
+            config.save(&paths.config_file())?;
+            println!("Pointed the `librarian` skill source at this machine's clone: {}", clone.display());
+        }
+        None => eprintln!(
+            "{} the `librarian` source path does not exist on this machine; fix `path` in librarian.toml or remove that source.",
+            "warn:".yellow().bold()
+        ),
+    }
+    Ok(())
+}
+
+const SESSION_HOOK: &str = r#"{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "librarian status --warn" } ] } ] } }"#;
+
+fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: bool) -> Result<ExitCode> {
     let config_path = paths.config_file();
-    if config_path.exists() && !force {
+    let dir = &paths.config_dir;
+
+    // New machine: bring back an existing config repo and install everything in it.
+    if let Some(url) = remote
+        && !config_path.exists()
+        && dir_is_empty(dir)
+    {
+        git::clone(url, dir)?;
+        if config_path.exists() {
+            println!("Cloned your config from {url} into {}", dir.display());
+            point_librarian_source_at_this_clone(paths)?;
+            return cmd_sync(paths, None, SyncOptions::default(), false);
+        }
+        println!("Cloned {url} (no librarian.toml in it yet); setting it up.");
+    }
+
+    let fresh = !config_path.exists() || force;
+    if !fresh && remote.is_none() {
         bail!(
-            "{} already exists (pass --force to overwrite)",
+            "{} already exists (pass --force to overwrite, or --remote <url> to connect it to a git remote)",
             config_path.display()
         );
     }
-    fs::create_dir_all(&paths.config_dir)?;
-    fs::write(&config_path, starter_toml())?;
-    println!("Created {}", config_path.display());
-    println!("Next:");
-    println!("  librarian add techguysServers/skills --name techguys --plugin engineering,project-management --targets cursor,codex,gemini");
+    fs::create_dir_all(dir)?;
+    if fresh {
+        let mut body = starter_toml().to_string();
+        if let Some(clone) = librarian_clone() {
+            let path = toml::Value::String(clone.to_string_lossy().into_owned());
+            body.push_str(&format!(
+                "\n# The `librarian` skill from your clone of the-librarian: teaches agents these commands.\n\
+                 # `git pull` in the clone, then `librarian sync`, updates it.\n\
+                 [[sources]]\nname = \"librarian\"\npath = {path}\nskills = [\"librarian\"]\n"
+            ));
+        }
+        fs::write(&config_path, body)?;
+        println!("Created {}", config_path.display());
+    }
+
+    if !no_git && !git::is_repo(dir) {
+        git::run_in(dir, &["init", "-q"])?;
+        // Store and check out personal content with \n endings on every OS.
+        let attrs = dir.join(".gitattributes");
+        if !attrs.exists() {
+            fs::write(&attrs, "* text=auto eol=lf\n")?;
+        }
+        println!("Made {} a git repo: `librarian save` commits (and pushes) your skills.", dir.display());
+    }
+    if let Some(url) = remote
+        && git::is_repo(dir)
+    {
+        if git::run_in(dir, &["remote", "get-url", "origin"]).is_err() {
+            git::run_in(dir, &["remote", "add", "origin", url])?;
+            println!("Added remote origin {url}");
+        } else {
+            println!("Remote origin already set (`git -C {} remote -v`); left as is.", dir.display());
+        }
+    }
+
+    let mut code = ExitCode::SUCCESS;
+    if fresh && load_config(paths)?.sources.iter().any(|s| s.name == "librarian") {
+        let config = load_config(paths)?;
+        let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+        let mut state = MachineState::load_or_default(&paths.state_file())?;
+        let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, SyncOptions::default())?;
+        lock.save(&paths.lock_file())?;
+        state.save(&paths.state_file())?;
+        code = sync_exit_code(Some(&report));
+        println!("Installed the `librarian` skill: ask any agent to create, copy or save a skill.");
+    }
+
+    println!("\nNext:");
+    println!("  librarian add techguysServers/skills --name techguys --plugin engineering   # team skills (any repo works, --skill picks single ones)");
     println!("  librarian new skill my-first-skill -d \"What it does and when to use it\"");
-    Ok(ExitCode::SUCCESS)
+    println!("  librarian save                                                             # commit (and push) your config");
+    if remote.is_none() {
+        println!("  librarian init --remote <your private repo URL>                            # back it up / use it on other machines");
+    }
+    println!("\nOptional, warn at each Claude Code session start when something is stale; merge into ~/.claude/settings.json:");
+    println!("  {SESSION_HOOK}");
+    Ok(code)
 }
 
 fn cmd_status(
@@ -154,6 +260,129 @@ fn cmd_status(
         }
     }
     Ok(ExitCode::from(1))
+}
+
+/// `status --warn`: one line for a SessionStart hook, never a failing exit code.
+fn cmd_status_warn(paths: &LibrarianPaths, remote: bool) -> ExitCode {
+    let result = (|| -> Result<Vec<String>> {
+        let config = load_config(paths)?;
+        let lock = Lockfile::load_or_default(&paths.lock_file())?;
+        let state = MachineState::load_or_default(&paths.state_file())?;
+        Ok(status::build_status(paths, &config, &lock, &state, remote, false)?.problems())
+    })();
+    match result {
+        Ok(problems) if problems.is_empty() => {}
+        Ok(problems) => {
+            let shown: Vec<&str> = problems.iter().take(3).map(String::as_str).collect();
+            let more = problems.len().saturating_sub(shown.len());
+            let tail = if more > 0 { format!("; and {more} more") } else { String::new() };
+            println!(
+                "librarian: {} skill problem(s): {}{tail}. Run `librarian doctor` for fixes.",
+                problems.len(),
+                shown.join("; ")
+            );
+        }
+        Err(e) => println!("librarian: could not check skills ({e:#})"),
+    }
+    ExitCode::SUCCESS
+}
+
+#[derive(Serialize)]
+struct Saved {
+    sync: SyncReport,
+    changed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    pushed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    push_error: Option<String>,
+}
+
+fn cmd_save(paths: &LibrarianPaths, message: Option<&str>, no_push: bool, json: bool) -> Result<ExitCode> {
+    let dir = &paths.config_dir;
+    if !git::is_repo(dir) {
+        bail!(
+            "{} is not a git repo yet. Run `librarian init --remote <your private repo URL>` (sets up git and the remote) or `git -C {} init`, then `librarian save` again.",
+            dir.display(),
+            dir.display()
+        );
+    }
+    let config = load_config(paths)?;
+    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut state = MachineState::load_or_default(&paths.state_file())?;
+    let opts = SyncOptions::default();
+    let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
+    lock.save(&paths.lock_file())?;
+    state.save(&paths.state_file())?;
+
+    git::run_in(dir, &["add", "-A"])?;
+    let porcelain = git::run_in(dir, &["status", "--porcelain"])?;
+    let changed: Vec<String> = porcelain
+        .lines()
+        .filter_map(|l| l.get(3..))
+        .map(|p| p.trim_matches('"').to_string())
+        .collect();
+
+    let mut commit = None;
+    if !changed.is_empty() {
+        let msg = match message {
+            Some(m) => m.to_string(),
+            None => default_save_message(&changed),
+        };
+        git::run_in(dir, &["commit", "-q", "-m", &msg])?;
+        commit = Some(git::run_in(dir, &["rev-parse", "--short", "HEAD"])?);
+    }
+
+    let has_remote = !git::run_in(dir, &["remote"])?.trim().is_empty();
+    let (mut pushed, mut push_error) = (false, None);
+    if has_remote && !no_push {
+        match git::run_in(dir, &["push", "-q", "-u", "origin", "HEAD"]) {
+            Ok(_) => pushed = true,
+            Err(e) => push_error = Some(format!("{e:#}")),
+        }
+    }
+
+    let code = if push_error.is_some() { ExitCode::FAILURE } else { sync_exit_code(Some(&report)) };
+    if json {
+        print_json(&Saved { sync: report, changed, commit, pushed, push_error })?;
+        return Ok(code);
+    }
+    output::print_sync_report(&report);
+    match &commit {
+        Some(c) => println!("{} {} file(s) in {} ({c})", "Committed".green().bold(), changed.len(), dir.display()),
+        None => println!("Nothing new to commit in {}.", dir.display()),
+    }
+    if pushed {
+        println!("{} to origin.", "Pushed".green().bold());
+    } else if let Some(e) = &push_error {
+        eprintln!("{} committed locally, but the push failed: {e}", "error:".red().bold());
+    } else if !has_remote {
+        println!("No remote yet: `librarian init --remote <url>` backs it up and lets other machines clone it.");
+    }
+    Ok(code)
+}
+
+/// "Save personal: skills/deploy-notes, rules/no-em-dash" from changed paths.
+fn default_save_message(changed: &[String]) -> String {
+    let mut items: Vec<String> = changed
+        .iter()
+        .map(|p| {
+            let parts: Vec<&str> = p.split('/').collect();
+            match parts.as_slice() {
+                [_, kind @ ("skills" | "commands" | "rules"), name, ..] => {
+                    format!("{kind}/{}", name.trim_end_matches(".md"))
+                }
+                _ => p.clone(),
+            }
+        })
+        .collect();
+    items.dedup();
+    let n = items.len();
+    let mut list = items.into_iter().take(5).collect::<Vec<_>>().join(", ");
+    if n > 5 {
+        list.push_str(&format!(" and {} more", n - 5));
+    }
+    format!("librarian save: {list}")
 }
 
 /// `sync` (update = None) or `update` (Some(source names), empty = all).
@@ -224,7 +453,22 @@ fn finish(
     } else {
         output::print_sync_report(report);
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(sync_exit_code(Some(report)))
+}
+
+/// Exit code 2 when a sync left something alone (an edited or unmanaged copy), so scripts and
+/// agents notice even though nothing failed.
+fn sync_exit_code(report: Option<&SyncReport>) -> ExitCode {
+    match report.map(|r| r.skipped()).unwrap_or(0) {
+        0 => ExitCode::SUCCESS,
+        n => {
+            eprintln!(
+                "{} {n} item(s) skipped because a copy was edited or is not managed (exit code 2). `librarian doctor` says how to resolve each.",
+                "librarian:".yellow().bold()
+            );
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn cmd_diff(paths: &LibrarianPaths, sources: Vec<String>, patch: bool, json: bool) -> Result<ExitCode> {
@@ -272,17 +516,16 @@ fn build_source(
     targets: Option<Vec<Target>>,
     commands: bool,
     rules: bool,
-    web: Option<String>,
 ) -> Result<SourceConfig> {
     let expanded = paths.resolve_user_path(&repo);
-    let looks_local = local || repo.starts_with('~') || repo.starts_with('.') || repo.starts_with('/');
+    let looks_local = local || looks_like_local_path(&repo);
     let (repo_url, path) = if local {
         if !expanded.is_dir() {
             bail!("{} is not a directory", expanded.display());
         }
-        (String::new(), Some(fs::canonicalize(&expanded)?.to_string_lossy().to_string()))
+        (String::new(), Some(canonicalize(&expanded)?.to_string_lossy().to_string()))
     } else if looks_local {
-        let abs = fs::canonicalize(&expanded)
+        let abs = canonicalize(&expanded)
             .map_err(|_| anyhow::anyhow!("{} does not exist", expanded.display()))?;
         if !abs.join(".git").exists() {
             bail!(
@@ -307,7 +550,6 @@ fn build_source(
         targets,
         commands,
         rules,
-        web,
     })
 }
 
@@ -341,23 +583,44 @@ struct Created<'a> {
     name: &'a str,
     source: &'a str,
     file: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
     targets: Vec<Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync: Option<SyncReport>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_new(
     paths: &LibrarianPaths,
     kind: ArtifactKind,
     name: &str,
     description: Option<&str>,
+    from: Option<&str>,
     source: &str,
     sync_now: bool,
     json: bool,
 ) -> Result<ExitCode> {
     let mut config = load_config_or_default(paths)?;
+    scaffold::validate_name(name)?;
+    // Fail before writing anything when another source already provides this name.
+    let lock_now = Lockfile::load_or_default(&paths.lock_file())?;
+    if let Some((other, _)) = lock_now.sources.iter().find(|(src, l)| {
+        src.as_str() != source && l.artifacts.iter().any(|a| a.kind == kind && a.name == name)
+    }) {
+        bail!("Source '{other}' already provides {kind} '{name}'; pick another name (two sources cannot install the same name)");
+    }
+    let origin = match from {
+        Some(q) => Some(the_librarian::fork::find_origin(paths, &config, &lock_now, kind, q)?),
+        None => None,
+    };
     let dir = scaffold::ensure_local_source(paths, &mut config, source, false)?;
-    let file = scaffold::create(&dir, kind, name, description)?;
+    let file = match &origin {
+        Some(o) => the_librarian::fork::fork(o, &dir, kind, name, description)?,
+        None => scaffold::create(&dir, kind, name, description)?,
+    };
     config.save(&paths.config_file())?;
     let targets = config
         .sources
@@ -379,10 +642,24 @@ fn cmd_new(
     };
 
     if json {
-        print_json(&Created { kind, name, source, file: &file, targets, sync: report })?;
-        return Ok(ExitCode::SUCCESS);
+        let code = sync_exit_code(report.as_ref());
+        print_json(&Created {
+            kind,
+            name,
+            source,
+            file: &file,
+            from: origin.as_ref().map(|o| o.label.clone()),
+            forked_from: origin.as_ref().and_then(|o| o.tracked.clone()),
+            targets,
+            sync: report,
+        })?;
+        return Ok(code);
     }
-    println!("{} {kind} {} in source '{source}'", "Created".green().bold(), file.display());
+    match &origin {
+        Some(o) => println!("{} {kind} {} in source '{source}' from {}", "Copied".green().bold(), file.display(), o.label),
+        None => println!("{} {kind} {} in source '{source}'", "Created".green().bold(), file.display()),
+    }
+    let code = sync_exit_code(report.as_ref());
     match report {
         Some(r) => output::print_sync_report(&r),
         None => {
@@ -393,7 +670,7 @@ fn cmd_new(
             }
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
 }
 
 #[derive(Serialize)]
@@ -460,9 +737,10 @@ fn cmd_adopt(
     lock.save(&paths.lock_file())?;
     state.save(&paths.state_file())?;
 
+    let code = sync_exit_code(Some(&report));
     if json {
         print_json(&Adopted { adopted: items, sync: Some(report) })?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(code);
     }
     for i in &items {
         println!(
@@ -474,7 +752,7 @@ fn cmd_adopt(
     if items.iter().any(|i| i.candidate.kind == ArtifactKind::Rule) {
         println!("Cursor has no global rules file: paste `librarian rules` into Cursor Settings > Rules > User Rules.");
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
 }
 
 fn cmd_doctor(paths: &LibrarianPaths, remote: bool, strict: bool, json: bool) -> Result<ExitCode> {
@@ -511,40 +789,6 @@ fn cmd_stats(paths: &LibrarianPaths, days: u32, json: bool) -> Result<ExitCode> 
         print_json(&report)?;
     } else {
         output::print_stats(&report);
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_view(paths: &LibrarianPaths, name: &str, local: bool, print: bool, days: u32) -> Result<ExitCode> {
-    let config = load_config_or_default(paths)?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
-    let state = MachineState::load_or_default(&paths.state_file())?;
-    let items = view::collect_items(paths, &config, &lock, &state, days)?;
-    let Some(item) = view::find(&items, name) else {
-        bail!("'{name}' is not a skill, command or rule your CLIs load. `librarian status --all` lists them.");
-    };
-
-    let (target, what) = match (&item.web_url, local) {
-        (Some(url), false) => (url.clone(), format!("on {}", view::web_label(url))),
-        _ => {
-            let page = view::render_item_page(
-                &paths.data_dir.join("view"),
-                item,
-                &items,
-                &RefContext::from_lock(&lock),
-                days,
-            )?;
-            (page.display().to_string(), "as a local page".to_string())
-        }
-    };
-
-    if print {
-        println!("{target}");
-        return Ok(ExitCode::SUCCESS);
-    }
-    match view::open_in_browser(&target) {
-        Ok(()) => println!("Opened {} {what}: {target}", item.name),
-        Err(e) => println!("Could not open a browser ({e}). Open this yourself:\n{target}"),
     }
     Ok(ExitCode::SUCCESS)
 }

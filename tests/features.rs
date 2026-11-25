@@ -189,11 +189,6 @@ fn update_reports_removed_and_changed_items_with_their_commits() {
 fn doctor_explain_and_stats_on_a_realistic_setup() {
     let repo = tempdir().unwrap();
     create_marketplace(repo.path());
-    write(
-        &repo.path().join("plugins/engineering/flow.yaml"),
-        "nodes:\n  review:\n    command: review\n    loads:\n      - skill: grilling\n        when: the plan is unclear\n",
-    );
-    commit_all(repo.path(), "flow");
     let home = tempdir().unwrap();
     let paths = LibrarianPaths::with_home(home.path());
     let config = Config {
@@ -235,7 +230,6 @@ fn doctor_explain_and_stats_on_a_realistic_setup() {
     assert_eq!(e.references, vec!["review"]);
     assert_eq!(e.unknown_references, vec!["engineering:linear"], "filtered out, so not resolvable");
     assert_eq!(e.referenced_by, vec!["/review"]);
-    assert_eq!(e.loaded_by, vec![("/review".to_string(), Some("the plan is unclear".to_string()))]);
     assert!(e.installs.iter().any(|i| i.target == Target::Cursor && i.state == CellState::Synced));
 
     // Usage from a Claude Code transcript

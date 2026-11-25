@@ -380,11 +380,9 @@ pub fn print_explain(e: &crate::explain::Explanation) {
         println!("  {}", d.dimmed());
     }
     let row = |label: &str, value: String| println!("  {:<14} {}", label.bold(), value);
-    let read = match &e.web_url {
-        Some(url) => format!("{url}  (`librarian view {}` opens it)", e.name),
-        None => format!("`librarian view {}` opens it as a formatted page", e.name),
-    };
-    row("Read", read);
+    if let Some(url) = &e.web_url {
+        row("Web", url.clone());
+    }
     if let Some(p) = &e.source_path {
         row("Source", p.display().to_string());
     }
@@ -404,18 +402,6 @@ pub fn print_explain(e: &crate::explain::Explanation) {
             let cell = TargetCell { state: i.state, detail: i.detail.clone() };
             let path = i.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
             println!("    {:<8} {:<26} {}", i.target.as_str(), format_cell(&cell).content(), path.dimmed());
-        }
-    }
-    if !e.loaded_by.is_empty() {
-        println!("  {}", "Loaded by (flow.yaml)".bold());
-        for (who, when) in &e.loaded_by {
-            println!("    {:<12} {}", who, when.as_deref().unwrap_or("always").dimmed());
-        }
-    }
-    if !e.loads.is_empty() {
-        println!("  {}", "Loads (flow.yaml)".bold());
-        for (skill, when) in &e.loads {
-            println!("    {:<30} {}", skill, when.as_deref().unwrap_or("always").dimmed());
         }
     }
     if !e.references.is_empty() {

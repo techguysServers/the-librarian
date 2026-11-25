@@ -303,7 +303,7 @@ pub fn copy_into_source(candidate: &AdoptCandidate, source_dir: &Path, name: &st
     Ok(dest)
 }
 
-fn mdc_to_rule(raw: &str) -> String {
+pub fn mdc_to_rule(raw: &str) -> String {
     let parsed = parse_markdown(raw);
     let fm = &parsed.frontmatter;
     let mut out = String::new();

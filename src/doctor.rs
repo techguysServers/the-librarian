@@ -18,6 +18,8 @@ use walkdir::WalkDir;
 use crate::claude_plugins::ClaudePluginIndex;
 use crate::config::{ArtifactKind, Config, Target};
 use crate::inventory::{SkillInfo, estimate_tokens};
+use crate::fork::ForkRef;
+use crate::hash::short_hash;
 use crate::lock::Lockfile;
 use crate::paths::{LibrarianPaths, RuleDest};
 use crate::readers::{
@@ -158,6 +160,9 @@ pub fn run_doctor(
             {
                 skills_checked += 1;
                 lint_skill(&info, &subject, &mut out);
+                if src.is_local() {
+                    check_fork(paths, config, lock, &path, &subject, &mut out);
+                }
                 if info.symlinks > 0 {
                     out.push(Severity::Warn, "install.symlink-skipped", &subject, None,
                         format!("{} symlink(s) in the skill folder are not installed (only regular files are copied)", info.symlinks),
@@ -332,7 +337,13 @@ pub fn run_doctor(
             let subject = format!("{} {}", row.kind, row.name);
             let (code, message, hint): (&'static str, String, Option<String>) = match cell.state {
                 CellState::Drifted => ("install.drifted", "edited locally; sync will not overwrite it".into(),
-                    Some("move the change into the source (or `librarian adopt`), or `librarian sync --force` to discard it".into())),
+                    Some(match (config.sources.iter().find(|s| s.name == row.source).is_some_and(|s| s.is_local()),
+                                paths.artifact_path(*target, row.kind, &row.name)) {
+                        (false, Some(p)) => format!(
+                            "keep your edit as your own {kind}: `librarian new {kind} {name}-custom --from {}`, then `librarian sync --force` restores the original",
+                            p.display(), kind = row.kind, name = row.name),
+                        _ => "move the change into the source, then `librarian sync`; or `librarian sync --force` to discard it".into(),
+                    })),
                 CellState::Missing => ("install.missing", "not installed".into(), Some("run `librarian sync`".into())),
                 CellState::Outdated => ("install.outdated", "older than librarian.lock".into(), Some("run `librarian sync`".into())),
                 CellState::Conflict => ("install.conflict", "an unmanaged copy with different content blocks the install".into(),
@@ -426,6 +437,38 @@ pub fn run_doctor(
 }
 
 /// Spec and size checks for one skill folder.
+/// A personal skill made with `librarian new --from`: say when the original changed since.
+fn check_fork(paths: &LibrarianPaths, config: &Config, lock: &Lockfile, skill_dir: &Path, subject: &str, out: &mut Out) {
+    let Ok(raw) = fs::read_to_string(skill_dir.join("SKILL.md")) else { return };
+    let Some(f) = crate::frontmatter::parse_markdown(&raw).frontmatter.forked_from.as_deref().and_then(ForkRef::parse) else {
+        return;
+    };
+    let Some(src) = config.sources.iter().find(|s| s.name == f.source) else {
+        out.push(Severity::Info, "fork.source-gone", subject, None,
+            format!("copied from {}:{}, but source '{}' is no longer in librarian.toml", f.source, f.name, f.source), None);
+        return;
+    };
+    let original = lock
+        .sources
+        .get(&f.source)
+        .and_then(|l| l.artifacts.iter().find(|a| a.kind == ArtifactKind::Skill && a.name == f.name));
+    match original {
+        None => out.push(Severity::Info, "fork.original-gone", subject, None,
+            format!("copied from {}:{}, which source '{}' no longer provides", f.source, f.name, f.source), None),
+        Some(a) if !a.source_hash.starts_with(&f.hash) => {
+            let dir = paths.source_dir(src);
+            let orig = if a.rel_path == "." { dir } else { dir.join(&a.rel_path) };
+            out.push(Severity::Info, "fork.original-changed", subject, None,
+                format!("{}:{} changed since you copied it", f.source, f.name),
+                Some(format!(
+                    "compare with {}; when you have taken what you want, set `forked-from` to \"{}:{}@{}\"",
+                    orig.display(), f.source, f.name, short_hash(&a.source_hash)
+                )));
+        }
+        Some(_) => {}
+    }
+}
+
 fn lint_skill(info: &SkillInfo, subject: &str, out: &mut Out) {
     if !info.has_frontmatter {
         out.push(Severity::Error, "spec.frontmatter", subject, None,
@@ -449,6 +492,11 @@ fn lint_skill(info: &SkillInfo, subject: &str, out: &mut Out) {
         _ => {}
     }
     let desc_len = info.description.as_deref().map_or(0, |d| d.chars().count());
+    if info.description.as_deref().is_some_and(|d| d.trim_start().starts_with("TODO")) {
+        out.push(Severity::Warn, "spec.description-todo", subject, None,
+            "the description is still the TODO placeholder from `librarian new`; agents will not know when to load it",
+            Some("say what it does and when to use it, then `librarian sync`".into()));
+    }
     if desc_len == 0 {
         out.push(Severity::Error, "spec.description-missing", subject, None,
             "no description; agents decide when to load a skill from its description", Some(SPEC_URL.into()));

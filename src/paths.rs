@@ -25,9 +25,39 @@ pub struct LibrarianPaths {
     pub data_dir: PathBuf,
 }
 
+/// True when `raw` names a directory on this machine rather than a git URL or `owner/repo`:
+/// `~`, `.`, `/`, `\\` prefixes, or a Windows drive path such as `C:\skills` or `C:/skills`.
+pub fn looks_like_local_path(raw: &str) -> bool {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/');
+    s.starts_with('~') || s.starts_with('.') || s.starts_with('/') || s.starts_with('\\') || drive
+}
+
+/// `fs::canonicalize` without Windows' `\\?\` prefix on ordinary drive paths, which git and
+/// most tools do not accept.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::fs::canonicalize(path)?;
+    let s = abs.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(abs)
+}
+
 impl LibrarianPaths {
     pub fn detect() -> Result<Self> {
-        let home_dir = dirs::home_dir().context("Could not determine home directory")?;
+        // LIBRARIAN_HOME replaces the home folder for everything (CLI folders included). Tests
+        // use it because `dirs::home_dir()` ignores $HOME on Windows.
+        let home_dir = match env::var_os("LIBRARIAN_HOME") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => dirs::home_dir().context("Could not determine home directory")?,
+        };
         let config_dir = match env::var_os("LIBRARIAN_CONFIG_DIR") {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
             _ => home_dir.join(".config").join("librarian"),
@@ -83,7 +113,7 @@ impl LibrarianPaths {
         if raw == "~" {
             return self.home_dir.clone();
         }
-        if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
             return self.home_dir.join(rest);
         }
         let p = PathBuf::from(raw);
@@ -219,5 +249,27 @@ impl LibrarianPaths {
             Target::Cursor | Target::Agents => return None,
         };
         Some(dir.join(format!("{name}.{ext}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_local_paths_on_every_os() {
+        for local in ["~/skills", "~\\skills", "./x", "../x", "/abs", r"C:\Users\me\skills", "c:/skills", r"\\server\share"] {
+            assert!(looks_like_local_path(local), "{local}");
+        }
+        for remote in ["techguysServers/skills", "https://github.com/o/r.git", "git@github.com:o/r.git"] {
+            assert!(!looks_like_local_path(remote), "{remote}");
+        }
+    }
+
+    #[test]
+    fn expands_tilde_with_either_separator() {
+        let p = LibrarianPaths::with_home("/home/me");
+        assert_eq!(p.resolve_user_path("~/a"), PathBuf::from("/home/me").join("a"));
+        assert_eq!(p.resolve_user_path("~\\a"), PathBuf::from("/home/me").join("a"));
     }
 }

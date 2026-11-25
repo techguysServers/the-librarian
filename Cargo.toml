@@ -1,8 +1,8 @@
 [package]
 name = "the-librarian"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2024"
-description = "Manage AI agent skills and slash commands across CLIs with version and drift visibility"
+description = "Manage AI agent skills, slash commands and rules across CLIs with version and drift visibility"
 
 [[bin]]
 name = "librarian"
@@ -16,7 +16,6 @@ colored = "3"
 comfy-table = "7"
 dirs = "6"
 hex = "0.4"
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

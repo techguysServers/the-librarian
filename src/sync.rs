@@ -72,6 +72,22 @@ impl SyncReport {
         }
     }
 
+    /// Items left alone because a copy was edited or is not ours (not counted in dry runs).
+    pub fn skipped(&self) -> usize {
+        if self.dry_run {
+            return 0;
+        }
+        self.actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.action,
+                    SyncActionKind::SkippedDrifted | SyncActionKind::SkippedUnmanaged | SyncActionKind::SkippedPruneDrifted
+                )
+            })
+            .count()
+    }
+
     pub fn count(&self, kind: SyncActionKind) -> usize {
         self.actions.iter().filter(|a| a.action == kind).count()
     }
@@ -801,13 +817,30 @@ fn write_dir_clean(files: &[RenderedFile], dest: &Path) -> Result<()> {
         return Err(err);
     }
 
-    if fs::symlink_metadata(dest).is_ok() {
-        remove_path(dest)?;
+    // On Windows an editor, indexer or antivirus can hold a file for a moment: retry briefly.
+    let mut attempt = 0;
+    loop {
+        let result = (|| -> Result<()> {
+            if fs::symlink_metadata(dest).is_ok() {
+                remove_path(dest)?;
+            }
+            fs::rename(&staging, dest).with_context(|| {
+                format!("Failed to install {} -> {}", staging.display(), dest.display())
+            })?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(err.context("a file may be open in another program (close it and run `librarian sync` again)"));
+            }
+        }
     }
-    fs::rename(&staging, dest).with_context(|| {
-        format!("Failed to install {} -> {}", staging.display(), dest.display())
-    })?;
-    Ok(())
 }
 
 #[cfg(unix)]

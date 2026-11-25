@@ -1,4 +1,4 @@
-# The Librarian v1.1 Specification
+# The Librarian v1.2 Specification
 
 ## Goal
 
@@ -8,17 +8,26 @@ Manage global AI agent skills (`SKILL.md`), workflow slash commands and always-o
 
 ### Files & Directories
 
+- `~/.config/librarian/` - A git repo (`librarian init` runs `git init` and writes `.gitattributes` with `* text=auto eol=lf`); `librarian save` commits it and pushes when it has a remote; `librarian init --remote <url>` clones it on a new machine.
 - `~/.config/librarian/librarian.toml` - Declarative manifest of git sources, plugin/skill filters, and target CLIs. Designed to live in a private git repository shared across computers.
 - `~/.config/librarian/librarian.lock` - Pinned commit SHAs, frontmatter versions, and content hashes for deterministic sync across machines. Committed alongside `librarian.toml`.
 - `~/.local/share/librarian/sources/<source-name>/` - Cached git clones managed via system `git`.
 - `~/.config/librarian/personal/` - Default local source for the user's own skills, commands and rules (`librarian new`, `librarian adopt`). Committed with the manifest.
 - `~/.local/share/librarian/state.json` - Per-machine ownership and installed-content hash registry (never committed).
 
+`~` is `dirs::home_dir()`: `$HOME` on Unix, `%USERPROFILE%` on Windows. The same relative paths are used on every OS. `LIBRARIAN_CONFIG_DIR` / `LIBRARIAN_DATA_DIR` move the two folders; `LIBRARIAN_HOME` replaces the home folder for everything (tests use it, because `$HOME` is ignored on Windows).
+
+### Content hashes
+
+All hashes are SHA-256 over file contents with `\r\n` normalized to `\n` (files containing a NUL byte are hashed as-is). A checkout made with `core.autocrlf=true` therefore hashes like the same checkout on macOS or Linux: no spurious drift, outdated rows or lockfile churn between machines. Directory hashes cover `(relative path with /, contents)` pairs, ignoring `.git` and `.DS_Store`.
+
 ### Sources
 
 1. **Marketplace git repos** containing `.claude-plugin/marketplace.json` (e.g. `techguysServers/skills`). Supports selecting specific plugins via `plugins = [...]`.
 2. **Standard skill git repos** containing `skills/*/SKILL.md` (and optional `commands/*.md`, `rules/*.md`). Supports selecting specific skills via `skills = [...]`.
-3. **Local directories** (`path = "..."` instead of `repo`; relative paths resolve against the config dir). Same layout as 2. Not pinned: the lockfile records `commit = "local"` and content hashes, and every `sync` re-reads the directory.
+3. **Local directories** (`path = "..."` instead of `repo`; relative paths resolve against the config dir; `~/`, `~\`, drive letters and UNC paths are recognized). Same layout as 2. Not pinned: the lockfile records `commit = "local"` and content hashes, and every `sync` re-reads the directory.
+
+`librarian init` adds a local source named `librarian` pointing at the clone the binary was built from (`CARGO_MANIFEST_DIR`, filtered to `skills = ["librarian"]`) when that clone still exists, and installs it. On `init --remote`, if that source's path does not exist on this machine, it is repointed at this machine's clone.
 
 Each source sets exactly one of `repo` or `path`. `commands = false` / `rules = false` skip those kinds.
 
@@ -62,40 +71,52 @@ When Claude's native plugin differs from `librarian.lock` (`plugin!`), status co
 Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugin cache paths. `status` reports:
 - `plugin` when a skill/command is loaded via Claude's native plugin at the same content/version as `librarian.lock`.
 - `plugin!` when Claude's native plugin version differs from `librarian.lock`.
-- `dup` when an item exists in both `~/.claude/skills` (or `commands`) and Claude's native plugin cache.
+- `dup!` when an item exists in both `~/.claude/skills` (or `commands`) and Claude's native plugin cache.
 
 ### Safety Rules
 
 - `sync` never overwrites an `unmanaged` file/directory unless `--force` is passed.
 - `sync` never overwrites a `drifted` (locally edited) managed file/directory unless `--force` is passed.
 - `sync` only prunes files/directories recorded in `state.json` (and skips pruning if locally drifted unless `--force`).
+- Commands that sync (`sync`, `update`, `add`, `remove`, `adopt`, `new --sync`, `save`) exit 2 when they skipped a drifted or unmanaged item (not in dry runs), 1 on errors, 0 otherwise.
+- Skill installs replace the folder by delete + rename from a staging folder, retried briefly (Windows can hold files open).
 - An unmanaged copy identical to what would be installed is adopted; an unmanaged copy identical to the untranslated source is adopted and translated. Anything else is a `conflict` until `adopt` or `--force`.
 - A sync that changes nothing leaves `librarian.lock` byte-identical (`resolved_at` only moves when the commit or artifacts change).
 - `diff` restores every cached clone to its locked commit before returning.
 
-### CLI Commands (v1.1)
+### Copies (`new --from`)
 
-- `librarian init` - Create starter `~/.config/librarian/librarian.toml`.
-- `librarian status [--remote] [--all] [--check [--quiet]] [--json]` - Skill, command & rule x CLI matrix. `--check` exits 1 when something is drifted, missing, outdated, in conflict, duplicated, behind in Claude's native plugin, or (with `--remote`) behind upstream. Annotated tags are compared by the commit they point to.
+`librarian new <kind> <name> --from <existing>` copies an item into a local source under a new name instead of writing the template. `<existing>` resolves in order: a path (skill folder, `SKILL.md`, or command/rule file); an item in `librarian.lock` by `<name>`, `<source>:<name>` or `<plugin>:<name>` (ambiguous names must be qualified); a Claude Code plugin item; an unmanaged copy in a CLI folder (differing copies must be picked by path). A skill's whole folder is copied; its frontmatter `name` is rewritten and, when the original is in the lockfile, `metadata.forked-from: "<source>:<name>@<7-char source hash>"` is added. `doctor` reports `fork.original-changed` (Info) when the original's current hash no longer starts with that value, `fork.original-gone` / `fork.source-gone` when it disappeared. `new` refuses a name another source already provides, before writing anything.
+
+### CLI Commands (v1.2)
+
+- `librarian init [--force] [--remote <url>] [--no-git]` - Starter `librarian.toml` with the `librarian` skill source, `git init` of the config folder, install of that skill, and the SessionStart hook snippet. With `--remote` and an empty config folder: clone it and sync. With `--remote` on an existing setup: add `origin`.
+- `librarian status [--remote] [--all] [--check [--quiet]] [--warn] [--json]` - Skill, command & rule x CLI matrix. `--check` exits 1 when something is drifted, missing, outdated, in conflict, duplicated, behind in Claude's native plugin, or (with `--remote`) behind upstream. `--warn` prints one line on stdout when there is a problem (or an error) and always exits 0, for hooks. Annotated tags are compared by the commit they point to.
 - `librarian sync [--dry-run] [--force] [--json]` - Materialize `librarian.lock` into enabled CLI targets.
 - `librarian update [source] [--dry-run] [--force] [--json]` - Fetch latest upstream commits, update `librarian.lock`, sync, and print what changed per item with the commits that touched it.
 - `librarian diff [source] [-p] [--json]` - What `update` would change, without changing anything.
 - `librarian add <repo|path> [--local] [--name ...] [--ref ...] [--plugin ...] [--skill ...] [--targets ...] [--no-commands] [--no-rules] [--json]` - Add a source, lock it, and sync.
 - `librarian remove <source> [--dry-run] [--force] [--json]` - Remove a source and prune owned copies.
-- `librarian new skill|command|rule <name> [-d ...] [--source personal] [--sync] [--json]` - Scaffold personal content (creates the local source on first use).
+- `librarian new skill|command|rule <name> [-d ...] [--from <existing>] [--source personal] [--sync] [--json]` - Scaffold personal content, or copy an existing item (creates the local source on first use).
+- `librarian save [-m ...] [--no-push] [--json]` - Sync, `git add -A` + commit the config folder (default message lists the changed items), push to `origin` (`-u origin HEAD`) when a remote exists. A failed push exits 1 after the local commit.
 - `librarian adopt <names...> [--from <cli>] [--kind ...] [--source personal] [--dry-run] [--force] [--json]` - Move unmanaged items from a CLI folder into a local source and sync them everywhere. Every name is validated before anything is copied. Cursor `.mdc` rules are converted (`globs` -> `paths`).
 - `librarian doctor [--remote] [--strict] [--json]` - Health checks; exits 1 on errors (on warnings too with `--strict`).
-- `librarian explain <name|/command|plugin:name> [--days N] [--json]` - One item end to end.
+- `librarian explain <name|/command|plugin:name> [--days N] [--json]` - One item end to end, with its source file and, for GitHub/GitLab sources, its page at the locked commit.
 - `librarian stats [--days N] [--json]` - Context cost per CLI and usage from local Claude Code and Codex logs.
 - `librarian rules [--target cursor]` - Rules rendered as plain text for CLIs without a global rules file.
-- `librarian view <name> [--local] [--print] [--days N]` - Read one item without raw markdown: the source's `web` template if set, else the file on GitHub/GitLab at the locked commit, else (or with `--local`) a page rendered on demand. Only the requested item and its own `.md` files are rendered, into `<data dir>/view/`, which is emptied on every run (and never replaced if it was not made by `view`). Markdown via pulldown-cmark; `.md` links point at the rendered pages, other relative links at the file on disk, references to other items at their web pages.
 
 ### Deferred
 
-- `update --push` automatic commit/push of config repo
 - Custom arbitrary target directories
 - Converting commands into Codex skills (custom prompts are deprecated; a skill in `~/.agents/skills` would also be seen by Gemini CLI)
 - Subagents, MCP configs, project-local `.cursor`/`.claude` folders
 - Cursor native plugin detection (upstream ships `.cursor-plugin/plugin.json`)
 - Usage from Cursor and Gemini CLI (no comparable local logs)
-- Homebrew tap & GitHub Releases packaging
+- Homebrew tap & GitHub Releases packaging (install is from a clone: `cargo install --path .`)
+- Personal overrides ("flavours") of a team skill under the same name; `new --from` with a new name covers it for now
+- Promoting a personal skill to a team repo (open a PR to that repo by hand)
+
+### Removed in v1.2
+
+- `librarian view` and the per-source `web` page template (an unknown `web` key in an old `librarian.toml` is ignored): `explain` prints the file and its GitHub/GitLab link.
+- `flow.yaml` support in `explain`.

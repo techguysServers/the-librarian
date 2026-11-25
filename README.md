@@ -1,110 +1,219 @@
 # The Librarian
 
-Rust CLI that keeps AI agent skills (`SKILL.md`), slash commands and rules in sync across
-Claude Code, Cursor, Codex and Gemini CLI from one git-backed manifest. It shows versions, drift
-and duplicates, checks skills against each CLI's limits, measures their context cost, and tells
-you which ones you actually use.
+`librarian` is a Rust CLI for managing your AI agent skills (`SKILL.md`), slash commands and
+rules. It installs them into Claude Code and Cursor (also Codex and Gemini CLI) from one
+git-backed manifest, and works the same on macOS, Linux and Windows.
+
+Skills can come from anywhere:
+- a team marketplace repo (such as `techguysServers/skills`)
+- any other git repo, or just one skill out of it
+- a local folder
+- your own skills, kept in a private git repo that follows you to every machine
+
+`librarian` also shows versions, drift and duplicates, checks skills against each CLI's limits,
+measures their context cost, and tells you which ones you actually use.
 
 ## Install
 
+You build it from this repo. You need **git** and **Rust 1.85 or newer**.
+
+**macOS / Linux**
+
 ```bash
+# Rust (skip if `cargo --version` works): https://rustup.rs
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+git clone https://github.com/techguysServers/the-librarian.git
+cd the-librarian
 cargo install --path .
+librarian --version
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Git and Rust (skip what you have). rustup also offers to install the Visual Studio C++ Build
+# Tools, which Rust needs on Windows: accept.
+winget install --id Git.Git -e
+winget install --id Rustlang.Rustup -e
+# Open a new terminal so `git` and `cargo` are on PATH, then:
+
+git clone https://github.com/techguysServers/the-librarian.git
+cd the-librarian
+cargo install --path .
+librarian --version
+```
+
+`cargo install` puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows).
+rustup adds that folder to your PATH; open a new terminal if `librarian` is not found.
+
+**Keep the clone.** `librarian init` installs the clone's `skills/librarian` skill, which teaches
+your agents these commands. To update:
+
+```bash
+git pull
+cargo install --path .
+librarian sync
 ```
 
 ## Quick start
 
 ```bash
-librarian init
-
-# Team skills from a marketplace repo (skip Claude if Claude Code loads it as a native plugin)
-librarian add techguysServers/skills --name techguys \
-  --plugin engineering,project-management --targets cursor,codex,gemini
-
-# Your own skill, installed into every CLI
-librarian new skill deploy-notes -d "Write deploy notes from the git log. Use when asked for release notes."
-$EDITOR ~/.config/librarian/personal/skills/deploy-notes/SKILL.md
-librarian sync
+librarian init                                   # config folder, its git repo, the librarian skill
+librarian add techguysServers/skills --name techguys --plugin engineering
+librarian new skill deploy-notes -d "Write deploy notes from the git log. Use when asked for release notes." --sync
+librarian save                                   # commit your config (and push it, once it has a remote)
 ```
 
-## Personal skills, commands and rules
+`init` also prints a hook snippet for Claude Code that warns at session start when a skill is out
+of date. See [Warn at session start](#warn-at-session-start-claude-code).
 
-Personal content lives in a local source next to the manifest, `~/.config/librarian/personal/`:
+If Claude Code already loads the TechGuys marketplace as a native plugin, keep Claude out of that
+source so it isn't installed twice: `--targets cursor`.
+
+## Working with an agent
+
+Once `init` has run, every agent has the `librarian` skill. You can ask things like "make me a
+skill that writes deploy notes", "copy the team's `pr` skill and make it shorter", or "why isn't
+my skill loading?". The agent then runs this loop:
+
+| Step | Command |
+|---|---|
+| Create from a template | `librarian new skill <name> -d "<what it does and when to use it>" --sync` |
+| Or start from a copy of an existing skill | `librarian new skill <new-name> --from <existing> --sync` |
+| Edit | the file printed by `new`, under `~/.config/librarian/personal/` (never the installed copies) |
+| Install the edit everywhere | `librarian sync` |
+| Check it | `librarian doctor` (spec, size, description, broken references) |
+| Save it | `librarian save -m "<message>"`: sync, commit and push the config repo |
+
+All commands work without prompts. Most take `--json`, and the exit codes are listed under
+[Exit codes](#exit-codes).
+
+## Your own skills, commands and rules
+
+Your content lives in the `personal` source next to the manifest:
 
 ```
-personal/
+~/.config/librarian/personal/
   skills/<name>/SKILL.md    # plus any reference files or scripts
   commands/<name>.md        # Claude-style slash command; $ARGUMENTS works everywhere
   rules/<name>.md           # always-on instruction; optional `paths:` to scope it
 ```
 
-- `librarian new skill|command|rule <name> [-d "..."] [--sync]` scaffolds a valid file (and the
-  `personal` source in `librarian.toml` the first time).
-- `librarian adopt <names...> [--from <cli>] [--kind skill|command|rule]` takes things you already
-  have in one CLI folder (a hand-made Cursor skill, `~/.cursor/rules/*.mdc` rules) into the
-  personal source and installs them everywhere else. All names are checked before anything is
-  copied. Identical copies become managed; differing ones are left alone unless you pass `--force`.
+- **New:** `librarian new skill|command|rule <name> [-d "..."] [--sync]` writes a valid template.
+  `doctor` flags a template whose description still says `TODO`.
+- **Copy and change:** `librarian new skill <new-name> --from <existing>` copies a skill with its
+  reference files and gives it the new name. The original stays installed next to it.
+  - `<existing>` can be:
+    - a name: `pr`
+    - `<source>:<name>`: `techguys:pr`
+    - `<plugin>:<name>`: `engineering:pr`
+    - a Claude plugin skill
+    - a hand-made copy in a CLI folder
+    - a path to a skill folder
+  - A copy of a skill from one of your sources records `metadata.forked-from` in its frontmatter.
+    `librarian doctor` then tells you when the original changes upstream, and where to compare.
+- **Experiment:** edit the file and run `librarian sync`, and the change is live in every CLI.
+  Claude Code picks up skill changes without a restart.
+  - The git history of your config repo is the undo button.
+  - To delete an experiment, delete its folder and run `librarian sync`: the installed copies are
+    removed.
+- **Take over what you already have:** `librarian adopt <names...> [--from <cli>] [--kind
+  skill|command|rule]` copies a hand-made Cursor skill, or `~/.cursor/rules/*.mdc` rules, into
+  `personal/` and installs it everywhere.
+  - Identical copies become managed. Differing ones are left alone unless you pass `--force`.
+- **Names:** lowercase letters, digits and single hyphens, at most 64 characters, the same as the
+  folder name. Two sources cannot install the same name, so a copy of a team skill needs a new
+  name.
+- **Edited an installed copy by mistake?** `sync` will not overwrite it (it exits 2). `doctor`
+  gives the exact command to keep your edit as your own skill:
+  `librarian new skill <name>-custom --from <installed path>`. After that, `librarian sync
+  --force` restores the original.
 
-### Rules and Cursor
-
-Cursor does not load `~/.cursor/rules` globally (its global rules live in Settings > Rules >
-User Rules, which no file controls). `librarian doctor` lists rule files there that are not
-applied anywhere. To fix them:
+## Sources
 
 ```bash
-librarian adopt no-em-dash avoid-speculative-overengineering --kind rule --from cursor
-librarian rules | pbcopy   # paste into Cursor Settings > Rules > User Rules
+librarian add techguysServers/skills --name techguys --plugin engineering,project-management
+librarian add someone/their-skills --skill one-skill,another     # only some skills from a repo
+librarian add https://gitlab.com/org/skills.git --targets cursor  # any git URL, only for Cursor
+librarian add ~/code/my-skills --local                            # a folder, read as-is (not pinned)
+librarian remove their-skills                                     # remove a source and its installs
 ```
 
-The rules then reach Claude Code (`~/.claude/rules/`), Codex (`~/.codex/AGENTS.md`) and Gemini
-CLI (`~/.gemini/GEMINI.md`). A rule about one project belongs in that project's `.cursor/rules/`
-(which Cursor does load), not in your personal rules.
-- Local sources are not pinned by git: edit the file, run `librarian sync`, done. Because they sit
-  inside `~/.config/librarian`, committing that folder carries them to your other machines.
-- Any directory can be a local source: `librarian add ~/code/my-skills --local`.
+- Git sources are pinned in `librarian.lock`. `librarian diff` shows what upstream changed, and
+  `librarian update [source]` installs it.
+- A source is a marketplace repo (`.claude-plugin/marketplace.json`, filter with `--plugin`) or a
+  repo or folder with `skills/*/SKILL.md`, `commands/*.md` and `rules/*.md` (filter with `--skill`).
+- Local paths work in any form: `~/x`, `./x`, `/abs/x`, `C:\Users\me\x`, `~\x`.
 
-## Reading skills
+## Your config on every machine
+
+`~/.config/librarian` (manifest, lockfile and `personal/`) is a git repo. Back it up to a private
+repo once:
 
 ```bash
-librarian view grilling           # also `/build`, `engineering:linear`, a rule name
-librarian view grilling --print   # print the link instead of opening it
+librarian init --remote git@github.com:<you>/librarian-config.git
+librarian save
 ```
 
-- Items from a GitHub or GitLab source open on the web at the commit you have installed, where the
-  host renders the markdown (private repos need you to be signed in). Nothing is generated.
-- An item with no web page (personal skills, hand-made copies, Claude plugin skills) is rendered
-  on demand: only that item, plus its own reference files, into
-  `~/.local/share/librarian/view/`, which is emptied on every run. The page shows the formatted
-  text, its version, source, where it is installed and how often it was used; references to other
-  items link to their web pages. `--local` renders a GitHub item this way too (offline).
-- To send a source's items somewhere else, set a page template on the source, for example a
-  deployed TechGuys skills app:
+On another computer, after installing `librarian`:
 
-  ```toml
-  [[sources]]
-  name = "techguys"
-  repo = "https://github.com/techguysServers/skills.git"
-  web = "https://<your-deploy>/#/{kinds}/{plugin}/{name}"
-  ```
+```bash
+librarian init --remote git@github.com:<you>/librarian-config.git
+```
 
-  Placeholders: `{kinds}` (skills, commands, rules), `{kind}`, `{plugin}`, `{name}`, `{commit}`,
-  `{path}`.
+This clones your config and installs everything in it. It also points the `librarian` skill at
+that machine's clone of this repo, so a different user name or OS doesn't matter. Line endings
+are normalized (`.gitattributes`, and hashing ignores CRLF vs LF), so a Windows checkout never
+shows as changed.
 
-`librarian explain <name>` also prints the item's link.
+A sync that changes nothing leaves `librarian.lock` byte-identical, so machines don't produce
+spurious diffs.
 
 ## Health and understanding
 
 | Command | What it tells you |
 |---|---|
 | `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
-| `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for hooks and CI) |
-| `librarian doctor [--strict]` | Spec violations, oversized skills, references to skills that are not installed or no longer exist, a CLI loading the same skill twice, drift, plugin lag, ignored rule files, context cost |
-| `librarian explain <name>` | One item: source, version, size, listing cost, where it is installed, what references it, which commands load it (`flow.yaml`), how often it was used |
+| `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
+| `librarian status --warn` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
+| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost |
+| `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 
-Every command takes `--json`. Usage comes from local logs only (Claude Code transcripts in
-`~/.claude/projects`, Codex sessions in `~/.codex/sessions`); Cursor and Gemini CLI keep no
-comparable logs. Nothing is sent anywhere.
+Usage comes from local logs only: Claude Code transcripts in `~/.claude/projects` and Codex
+sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is sent
+anywhere.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Error. Also: `status --check` found a problem, `doctor` found an error (with `--strict`, a warning) |
+| 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync` or `save` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
+
+`--json` works on every command except `init` and `rules`.
+
+### Warn at session start (Claude Code)
+
+Merge this into `~/.claude/settings.json` (`%USERPROFILE%\.claude\settings.json` on Windows). The
+same command works in every shell:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "librarian status --warn" }] }
+    ]
+  }
+}
+```
+
+It checks only local state, so it is instant. To also check upstream for new commits (one network
+call per source at every session start), use `librarian status --warn --remote`. Cursor has no
+equivalent hook, so run `librarian doctor` there.
 
 ### Limits `doctor` checks, and where they come from
 
@@ -116,32 +225,35 @@ comparable logs. Nothing is sent anywhere.
 | Skill listing | Claude Code reserves 1% of the context window by default; beyond it, descriptions of the least-used skills are dropped | [Claude Code skills](https://code.claude.com/docs/en/skills) |
 | `SKILL.md` length | keep the body under 500 lines; move details to files read on demand | [Anthropic skill authoring best practices](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices) |
 
-Token figures are estimates (about 4 characters per token). The listing (name + description) is
-paid in every session of every CLI; a `SKILL.md` body only when the skill triggers; reference
-files only when read.
+Token figures are estimates, at about 4 characters per token. Each CLI pays for a skill in three
+ways:
+- **The listing** (name and description): paid in every session.
+- **The `SKILL.md` body:** paid only when the skill triggers.
+- **Reference files:** paid only when read.
 
-### Warn at session start (Claude Code)
+## Rules and Cursor
 
-Add to `~/.claude/settings.json` so each session starts with a one-line warning when something is
-drifted, missing or behind:
+Cursor does not load `~/.cursor/rules` globally. Its global rules live in Settings > Rules >
+User Rules, which no file controls. `librarian doctor` lists rule files there that are not
+applied anywhere. To fix them:
 
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "librarian status --check --quiet 2>&1 || true" }] }
-    ]
-  }
-}
+```bash
+librarian adopt no-em-dash avoid-speculative-overengineering --kind rule --from cursor
+librarian rules > cursor-rules.txt   # then paste the text into Cursor Settings > Rules > User Rules
 ```
 
-This repo is also a skill source: `librarian add /path/to/the-librarian --name librarian` installs
-`skills/librarian`, which teaches agents to answer "which skills do I have / why isn't this one
-loading / what does it cost" with the commands above.
+To copy it straight to the clipboard instead, use `librarian rules | pbcopy` on macOS,
+`librarian rules | Set-Clipboard` in PowerShell, or `librarian rules | xclip -selection clipboard`
+on Linux.
+
+The rules then reach Claude Code (`~/.claude/rules/`), Codex (`~/.codex/AGENTS.md`) and Gemini
+CLI (`~/.gemini/GEMINI.md`). A rule about one project belongs in that project's `.cursor/rules/`
+(which Cursor does load), not in your personal rules.
 
 ## Where things are installed
 
-All installs are real copies, never symlinks.
+`~` is your home folder: `$HOME` on macOS and Linux, `%USERPROFILE%` on Windows. All installs are
+real copies, never symlinks.
 
 | Target | Skills | Commands | Rules |
 |---|---|---|---|
@@ -151,37 +263,40 @@ All installs are real copies, never symlinks.
 | `gemini` | `~/.gemini/skills/<name>/` | `~/.gemini/commands/<name>.toml` | managed block in `~/.gemini/GEMINI.md` |
 | `agents` | `~/.agents/skills/<name>/` | none | none |
 
-Codex reads personal skills from `~/.agents/skills` ([docs](https://developers.openai.com/codex/skills)),
-so the `codex` and `agents` targets share one copy there. Installs made by earlier versions in
-`~/.codex/skills` are moved on the next `sync`; skills you put there yourself are left alone
-(`doctor` lists them, `librarian adopt <names...> --from codex` takes them over). Gemini CLI also
-reads `~/.agents/skills` and prefers it over `~/.gemini/skills` when both have a skill, so the
-two identical copies cost nothing. Codex has deprecated custom prompts in favor of skills
-([docs](https://developers.openai.com/codex/custom-prompts)); commands are still written to
+Codex and Gemini CLI both read `~/.agents/skills`:
+- Codex reads personal skills from there ([docs](https://developers.openai.com/codex/skills)), so
+  the `codex` and `agents` targets share one copy.
+  - Installs made by earlier versions in `~/.codex/skills` are moved on the next `sync`.
+  - Skills you put in `~/.codex/skills` yourself are left alone. `doctor` lists them, and
+    `librarian adopt <names...> --from codex` takes them over.
+- Gemini CLI prefers `~/.agents/skills` over `~/.gemini/skills` when both have a skill, so the two
+  identical copies cost nothing.
+
+Codex has deprecated custom prompts in favor of skills
+([docs](https://developers.openai.com/codex/custom-prompts)). Commands are still written to
 `~/.codex/prompts` for versions that load them.
 
-Managed blocks sit between `<!-- librarian:begin -->` and `<!-- librarian:end -->`; text outside
-them is never touched. Plugin references (`engineering:linear`, `/engineering:review`) are
-flattened in prose markdown because installed copies have no plugin namespace; files under a
+Managed blocks sit between `<!-- librarian:begin -->` and `<!-- librarian:end -->`, and text
+outside them is never touched. Installed copies have no plugin namespace, so plugin references
+(`engineering:linear`, `/engineering:review`) are flattened in prose markdown. Files under a
 `templates/` folder are copied byte for byte.
-
-## Multi-computer setup
-
-Commit `~/.config/librarian/` (manifest, lockfile, personal source) to a private git repo. On any
-other computer:
-
-```bash
-git clone <your-librarian-config-repo> ~/.config/librarian
-librarian sync
-```
-
-A sync that changes nothing leaves `librarian.lock` byte-identical, so machines don't produce
-spurious diffs.
 
 ## Files
 
-- `~/.config/librarian/librarian.toml`: sources and target CLIs.
-- `~/.config/librarian/librarian.lock`: pinned commits, versions and content hashes.
-- `~/.config/librarian/personal/`: your own skills, commands and rules.
-- `~/.local/share/librarian/sources/`: cached git clones (not committed).
-- `~/.local/share/librarian/state.json`: what this machine installed, with hashes (not committed).
+| Path | What it holds |
+|---|---|
+| `~/.config/librarian/librarian.toml` | sources and target CLIs (committed) |
+| `~/.config/librarian/librarian.lock` | pinned commits, versions and content hashes (committed) |
+| `~/.config/librarian/personal/` | your own skills, commands and rules (committed) |
+| `~/.local/share/librarian/sources/` | cached git clones (not committed) |
+| `~/.local/share/librarian/state.json` | what this machine installed, with hashes (not committed) |
+
+The same paths are used on Windows, under `%USERPROFILE%`. Environment variables:
+- `LIBRARIAN_CONFIG_DIR` and `LIBRARIAN_DATA_DIR` move the two folders.
+- `LIBRARIAN_HOME` replaces the home folder for everything, CLI folders included. It is meant for
+  tests and sandboxes.
+
+## Developing
+
+See [AGENTS.md](AGENTS.md). In short: `cargo test` and `cargo clippy --all-targets -- -D
+warnings`. CI runs both on macOS, Linux and Windows.

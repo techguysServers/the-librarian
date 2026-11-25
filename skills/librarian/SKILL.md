@@ -1,15 +1,42 @@
 ---
 name: librarian
-description: Inspect and manage the user's AI skills, slash commands and rules across Claude Code, Cursor, Codex and Gemini CLI with the `librarian` CLI. Use when the user asks which skills they have, why a skill is not loading, what changed upstream, how much context skills cost, which skills they actually use, or wants to create, adopt or share a personal skill, command or rule.
+description: Create, copy, test and save the user's own AI skills, slash commands and rules, and inspect what is installed across Claude Code, Cursor, Codex and Gemini CLI, with the `librarian` CLI. Use when the user wants to make or change a skill, command or rule, copy a team skill to customize it, save or back up their skills, asks which skills they have, why one is not loading, what changed upstream, or what skills cost in context.
 metadata:
-  version: 1.1.0
+  version: 1.2.0
 ---
 
 # The Librarian
 
-`librarian` keeps skills (`SKILL.md` folders), slash commands and rules in sync across CLIs from
-one manifest (`~/.config/librarian/librarian.toml`) and lockfile. Prefer its `--json` output when
-you need to reason over results.
+`librarian` installs skills (`SKILL.md` folders), slash commands and rules into every CLI from one
+manifest, `~/.config/librarian/librarian.toml`. That folder is a git repo; the user's own content
+lives in `~/.config/librarian/personal/`. Commands never prompt; add `--json` when you need to
+reason over the result.
+
+## Make a skill (the loop)
+
+1. **Create** one of:
+   - from scratch: `librarian new skill <name> -d "<what it does and when to use it>" --sync`
+   - from an existing skill: `librarian new skill <new-name> --from <existing> --sync`, where
+     `<existing>` is `<name>`, `<source>:<name>`, `<plugin>:<name>` or a path to a skill folder.
+     Use this when the user wants "the team's X, but different". The original stays installed.
+   - also `command` and `rule` instead of `skill`.
+2. **Edit** the file `new` printed (under `~/.config/librarian/personal/`). Never edit installed
+   copies in `~/.claude`, `~/.cursor`, `~/.agents`, `~/.codex` or `~/.gemini`.
+3. **Install** the edit everywhere: `librarian sync`. Claude Code picks it up without a restart.
+4. **Check**: `librarian doctor`. Fix every finding about this skill before saving.
+5. **Save**: `librarian save -m "<what changed>"`. It syncs, commits the config repo and pushes it
+   when it has a remote. Saving is what makes the skill survive and reach the user's other
+   machines; do it when the user is happy with the skill.
+
+Writing the skill:
+- Name: lowercase letters, digits and single hyphens, at most 64 characters, same as the folder.
+  It must not clash with a skill from another source (`new` refuses; pick another name).
+- Description: what it does and when to use it, under 1024 characters. Every CLI reads it in
+  every session to decide when to load the skill, so make it specific and short.
+- Keep `SKILL.md` under 500 lines. Put details in files next to it (`references/x.md`) and say in
+  `SKILL.md` when to read them.
+
+To delete a personal skill: delete its folder under `personal/skills/`, then `librarian sync`.
 
 ## Answer questions
 
@@ -17,30 +44,29 @@ you need to reason over results.
 |---|---|
 | What do I have, is anything out of date or edited? | `librarian status` (`--all` adds unmanaged items, `--remote` checks upstream) |
 | Is my setup healthy? Why does a skill not load? | `librarian doctor` |
-| What is this skill, who loads it, is it used? | `librarian explain <name>` (also `/command`, `plugin:name`) |
+| What is this skill, where is its file, who uses it? | `librarian explain <name>` (also `/command`, `plugin:name`); read the `Source` file it prints |
 | How much context do skills cost, which are unused? | `librarian stats --days 30` |
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
-| Show me / let me read a skill | `librarian view <name> --print` gives a link: its GitHub page, or a formatted local page for items with none |
 
-Report findings in plain words and quote the hint `doctor` gives. Do not run `update` or
-`sync --force` without the user's go-ahead: they change files in every CLI folder.
+Report findings in plain words and quote the hint `doctor` gives.
 
-## Create or adopt personal content
+## Ask first
 
-- New: `librarian new skill <name> -d "<what it does and when to use it>"` (also `command`,
-  `rule`). It writes into `~/.config/librarian/personal/`; edit the file there, then
-  `librarian sync` installs it into every CLI.
-- Existing copies in one CLI: `librarian adopt <names...> [--from cursor]` moves them into the
-  personal source and installs them everywhere. Cursor `.mdc` rules: `--kind rule`. A rule about
-  a single project belongs in that project's `.cursor/rules/`, not in personal rules.
-- Names: lowercase letters, digits and hyphens, at most 64 characters, same as the folder.
-- Descriptions: what it does and when to use it, under 1024 characters. They are loaded in every
-  session, so keep them short. Keep `SKILL.md` under 500 lines; put details in files next to it
-  and say when to read them.
+Do not run these without the user's go-ahead; they change files in every CLI folder or publish:
+`librarian update`, `librarian sync --force`, `librarian remove`, `librarian save` when the user
+has not asked to save.
 
-## Rules for editing
+## Exit codes
 
-- Never edit an installed copy (`~/.cursor/skills/...`, `~/.codex/AGENTS.md` block, ...). Edit the
-  source, then `librarian sync`. Edited copies show as `drifted` and sync will not overwrite them.
+`0` done. `1` error, or `status --check` / `doctor` found a problem. `2` a sync finished but left an
+edited or unmanaged copy alone: run `librarian doctor`, which gives the command to keep the edit
+as a new skill (`librarian new skill <name>-custom --from <installed path>`) or to discard it.
+
+## Other sources and Cursor
+
+- Add a repo or one skill from it: `librarian add <owner/repo|url|path> [--skill a,b] [--plugin p] [--targets claude,cursor]`.
+- Existing hand-made copies in one CLI: `librarian adopt <names...> [--from cursor]` takes them
+  into `personal/` and installs them everywhere. Cursor `.mdc` rules: `--kind rule`.
 - Cursor has no global rules file: `librarian rules` prints the rules to paste into Cursor
-  Settings > Rules > User Rules.
+  Settings > Rules > User Rules. A rule about one project belongs in that project's
+  `.cursor/rules/`, not in personal rules.

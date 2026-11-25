@@ -15,11 +15,20 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Create a starter ~/.config/librarian/librarian.toml
+    /// Set up ~/.config/librarian: a starter librarian.toml, a git repo for it, and this clone's
+    /// `librarian` skill so your agents know the commands. With --remote on a new machine, clone
+    /// your existing config repo instead and install everything in it.
     Init {
         /// Overwrite an existing librarian.toml
         #[arg(long)]
         force: bool,
+        /// Your private config repo: cloned when ~/.config/librarian is empty, otherwise added as
+        /// its `origin` so `librarian save` pushes there
+        #[arg(long, value_name = "GIT_URL")]
+        remote: Option<String>,
+        /// Do not make the config folder a git repo
+        #[arg(long)]
+        no_git: bool,
     },
 
     /// Show skill, command and rule version/drift matrix across CLIs
@@ -36,6 +45,10 @@ pub enum Commands {
         /// With --check: print only the problems (nothing when all is well)
         #[arg(long, short = 'q')]
         quiet: bool,
+        /// One short warning on stdout when something needs attention, nothing otherwise; always
+        /// exits 0. Meant for a Claude Code SessionStart hook (same command on every OS)
+        #[arg(long, conflicts_with_all = ["json", "check"])]
+        warn: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -49,6 +62,20 @@ pub enum Commands {
         /// Overwrite drifted or unmanaged files and force-prune drifted removals
         #[arg(long)]
         force: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Sync, then commit your config folder (librarian.toml, librarian.lock, personal/) and push
+    /// it when it has a remote. How an agent "saves" a skill it made
+    Save {
+        /// Commit message (default: lists what changed)
+        #[arg(long, short = 'm')]
+        message: Option<String>,
+        /// Commit only, do not push
+        #[arg(long)]
+        no_push: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -109,9 +136,6 @@ pub enum Commands {
         /// Do not sync rules from this source
         #[arg(long)]
         no_rules: bool,
-        /// Web page template for `librarian view`, e.g. "https://<deploy>/#/{kinds}/{plugin}/{name}"
-        #[arg(long)]
-        web: Option<String>,
         /// Preview without writing CLI files
         #[arg(short = 'n', long)]
         dry_run: bool,
@@ -138,7 +162,8 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Create a personal skill, command or rule (in the `personal` source next to librarian.toml)
+    /// Create a personal skill, command or rule from a template, or from a copy of an existing one
+    /// (--from), in the `personal` source next to librarian.toml
     New {
         /// What to create
         kind: ArtifactKind,
@@ -147,6 +172,11 @@ pub enum Commands {
         /// One-line description: what it does and when to use it
         #[arg(long, short = 'd')]
         description: Option<String>,
+        /// Start from a copy of an existing skill, command or rule instead of the template:
+        /// `<name>`, `<source>:<name>`, `<plugin>:<name>`, or a path to a skill folder or file.
+        /// The original stays installed; `doctor` says when it changes after you copied it.
+        #[arg(long, value_name = "EXISTING")]
+        from: Option<String>,
         /// Local source to create it in (created if missing)
         #[arg(long, default_value = "personal")]
         source: String,
@@ -219,22 +249,6 @@ pub enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
-    },
-
-    /// Read a skill, command or rule without raw markdown: opens its page on GitHub (or the
-    /// source's `web` page), or renders just that item locally when it has no web page
-    View {
-        /// Name, `/command` or `plugin:name`
-        name: String,
-        /// Use the local page even when the item has a web page
-        #[arg(long)]
-        local: bool,
-        /// Print the link instead of opening a browser
-        #[arg(long)]
-        print: bool,
-        /// Usage window in days shown on a local page
-        #[arg(long, default_value_t = 30)]
-        days: u32,
     },
 
     /// Print the rules a CLI should get, for CLIs with no global rules file (Cursor: paste into

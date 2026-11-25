@@ -150,12 +150,6 @@ pub struct SourceConfig {
     pub commands: bool,
     #[serde(default = "default_true")]
     pub rules: bool,
-    /// Web page for an item, used by `librarian view`. Placeholders: {kinds} (skills, commands,
-    /// rules), {kind}, {plugin}, {name}, {commit}, {path}. Without it, GitHub/GitLab sources link
-    /// to the file at the locked commit. Example for a deployed TechGuys skills app:
-    /// "https://<deploy>/#/{kinds}/{plugin}/{name}"
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web: Option<String>,
 }
 
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.
@@ -310,7 +304,7 @@ pub fn normalize_repo_url(input: &str) -> String {
 pub fn infer_source_name(repo: &str) -> String {
     let trimmed = repo.trim().trim_end_matches('/').trim_end_matches(".git");
     let last = trimmed
-        .rsplit(['/', ':'])
+        .rsplit(['/', '\\', ':'])
         .next()
         .unwrap_or("source")
         .trim();
@@ -344,6 +338,7 @@ mod tests {
     #[test]
     fn infers_source_name() {
         assert_eq!(infer_source_name("techguysServers/skills"), "skills");
+        assert_eq!(infer_source_name(r"C:\Users\me\my-skills"), "my-skills");
         assert_eq!(
             infer_source_name("https://github.com/vercel-labs/agent-browser.git"),
             "agent-browser"
