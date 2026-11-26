@@ -47,9 +47,10 @@ fn skills_get_plugin_refs_translated_but_templates_and_unknown_refs_do_not() {
         fs::read_to_string(skill.join("SKILL.md")).unwrap().lines().last().unwrap(),
         "After grilling, run /review and load linear."
     );
-    // CI templates are written into other repos where the namespaced name is right.
+    // CI templates are written into other repos where the namespaced name is right. Templates
+    // are copied as checked out, so a Windows checkout has CRLF endings.
     assert_eq!(
-        fs::read_to_string(skill.join("templates/ci.yml")).unwrap(),
+        fs::read_to_string(skill.join("templates/ci.yml")).unwrap().replace("\r\n", "\n"),
         "prompt: /engineering:review\n"
     );
     // A reference to a skill that does not exist is left for `doctor` to report.
@@ -235,13 +236,12 @@ fn codex_skills_live_in_agents_folder_and_v1_installs_move_there() {
 fn fake_claude_plugin(home: &std::path::Path, sha: &str, grilling: &str) {
     let cache = home.join(".claude/plugins/cache/tg/engineering").join(&sha[..12]);
     write(&cache.join("skills/grilling/SKILL.md"), grilling);
-    write(
-        &home.join(".claude/plugins/installed_plugins.json"),
-        &format!(
-            r#"{{"version":2,"plugins":{{"engineering@tg":[{{"installPath":"{}","gitCommitSha":"{sha}"}}]}}}}"#,
-            cache.display()
-        ),
-    );
+    // Built with serde_json so Windows backslashes are escaped, as in Claude's real file.
+    let installed = serde_json::json!({
+        "version": 2,
+        "plugins": { "engineering@tg": [{ "installPath": cache, "gitCommitSha": sha }] }
+    });
+    write(&home.join(".claude/plugins/installed_plugins.json"), &installed.to_string());
 }
 
 #[test]
