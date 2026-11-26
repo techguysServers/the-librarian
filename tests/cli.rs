@@ -166,6 +166,12 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     assert!(git(&cfg, &["log", "-1", "--format=%s"]).starts_with("librarian save: "), "default message lists the items");
     let remote = tempdir().unwrap();
     git(remote.path(), &["init", "-q", "--bare"]);
+    // The librarian runs git with HOME set to the test home, so the config repo's branch comes
+    // from git's built-in default, while this helper sees the real global config (CI sets
+    // init.defaultBranch). Point the remote's HEAD at the branch that will be pushed, as GitHub
+    // does for an empty repo, so the clone below checks it out.
+    let branch = git(&cfg, &["branch", "--show-current"]);
+    git(remote.path(), &["symbolic-ref", "HEAD", &format!("refs/heads/{}", branch.trim())]);
     let remote_arg = remote.path().to_string_lossy().to_string();
     let (code, out, err) = librarian(h, &["init", "--remote", &remote_arg]);
     assert_eq!(code, 0, "{out}{err}");
