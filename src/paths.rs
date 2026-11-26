@@ -50,22 +50,31 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(abs)
 }
 
+/// A folder override from the environment. Set but empty is an error, not "unset": it is what a
+/// failed `LIBRARIAN_HOME=$(mktemp -d)` produces, and falling back would write into the real
+/// home folder.
+fn dir_from_env(var: &str) -> Result<Option<PathBuf>> {
+    match env::var_os(var) {
+        None => Ok(None),
+        Some(dir) if dir.is_empty() => anyhow::bail!(
+            "{var} is set but empty; point it at a folder or unset it (did a `$(mktemp -d)` fail?)"
+        ),
+        Some(dir) => Ok(Some(PathBuf::from(dir))),
+    }
+}
+
 impl LibrarianPaths {
     pub fn detect() -> Result<Self> {
         // LIBRARIAN_HOME replaces the home folder for everything (CLI folders included). Tests
         // use it because `dirs::home_dir()` ignores $HOME on Windows.
-        let home_dir = match env::var_os("LIBRARIAN_HOME") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => dirs::home_dir().context("Could not determine home directory")?,
+        let home_dir = match dir_from_env("LIBRARIAN_HOME")? {
+            Some(dir) => dir,
+            None => dirs::home_dir().context("Could not determine home directory")?,
         };
-        let config_dir = match env::var_os("LIBRARIAN_CONFIG_DIR") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => home_dir.join(".config").join("librarian"),
-        };
-        let data_dir = match env::var_os("LIBRARIAN_DATA_DIR") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => home_dir.join(".local").join("share").join("librarian"),
-        };
+        let config_dir = dir_from_env("LIBRARIAN_CONFIG_DIR")?
+            .unwrap_or_else(|| home_dir.join(".config").join("librarian"));
+        let data_dir = dir_from_env("LIBRARIAN_DATA_DIR")?
+            .unwrap_or_else(|| home_dir.join(".local").join("share").join("librarian"));
         Ok(Self {
             home_dir,
             config_dir,

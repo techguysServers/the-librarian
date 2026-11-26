@@ -23,7 +23,9 @@ CI (`.github/workflows/ci.yml`) runs clippy and the tests on macOS, Linux and Wi
 
 - **Never run the CLI against the real home folder** while developing. Commands like `sync`,
   `init`, `adopt` and `save` write into `~/.claude`, `~/.cursor` and the rest. Use a throwaway
-  home: `LIBRARIAN_HOME=$(mktemp -d) cargo run -q -- init`. Tests do the same: `tests/cli.rs`
+  home: `H=$(mktemp -d "${TMPDIR:-/tmp}/lib.XXXX") && LIBRARIAN_HOME=$H cargo run -q -- init`.
+  The `&&` stops the chain if `mktemp` fails (it does in some sandboxes); an empty
+  `LIBRARIAN_HOME` is also refused by the CLI. Tests do the same: `tests/cli.rs`
   sets `LIBRARIAN_HOME`, and library tests use `LibrarianPaths::with_home(tempdir)`. Do not rely
   on `$HOME`, which Windows ignores.
 - **README, SPEC, the `librarian` skill and `--help` must match the CLI.** A change to a command,

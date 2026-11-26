@@ -208,3 +208,27 @@ fn todo_description_from_the_template_is_flagged() {
     let (_, doctor, _) = librarian(h, &["doctor"]);
     assert!(doctor.contains("still the TODO placeholder"), "{doctor}");
 }
+
+/// A failed `$(mktemp -d)` leaves LIBRARIAN_HOME empty. That must stop the command, not fall
+/// back to the real home folder.
+#[test]
+fn empty_path_variables_are_refused_instead_of_using_the_real_home() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    for var in ["LIBRARIAN_HOME", "LIBRARIAN_CONFIG_DIR", "LIBRARIAN_DATA_DIR"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_librarian"))
+            .args(["init", "--no-git"])
+            .env("LIBRARIAN_HOME", h)
+            .env("HOME", h)
+            .env("NO_COLOR", "1")
+            .env_remove("LIBRARIAN_CONFIG_DIR")
+            .env_remove("LIBRARIAN_DATA_DIR")
+            .env(var, "")
+            .output()
+            .expect("run librarian");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{var}: {stderr}");
+        assert!(stderr.contains(&format!("{var} is set but empty")), "{var}: {stderr}");
+    }
+    assert!(!h.join(".config").exists(), "nothing may be written");
+}

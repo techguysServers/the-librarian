@@ -295,6 +295,8 @@ The same paths are used on Windows, under `%USERPROFILE%`. Environment variables
 - `LIBRARIAN_CONFIG_DIR` and `LIBRARIAN_DATA_DIR` move the two folders.
 - `LIBRARIAN_HOME` replaces the home folder for everything, CLI folders included. It is meant for
   tests and sandboxes.
+- A variable that is set but empty is an error (exit 1), so a failed `$(mktemp -d)` never falls
+  back to your real home folder.
 
 ## Developing
 

@@ -15,7 +15,7 @@ Manage global AI agent skills (`SKILL.md`), workflow slash commands and always-o
 - `~/.config/librarian/personal/` - Default local source for the user's own skills, commands and rules (`librarian new`, `librarian adopt`). Committed with the manifest.
 - `~/.local/share/librarian/state.json` - Per-machine ownership and installed-content hash registry (never committed).
 
-`~` is `dirs::home_dir()`: `$HOME` on Unix, `%USERPROFILE%` on Windows. The same relative paths are used on every OS. `LIBRARIAN_CONFIG_DIR` / `LIBRARIAN_DATA_DIR` move the two folders; `LIBRARIAN_HOME` replaces the home folder for everything (tests use it, because `$HOME` is ignored on Windows).
+`~` is `dirs::home_dir()`: `$HOME` on Unix, `%USERPROFILE%` on Windows. The same relative paths are used on every OS. `LIBRARIAN_CONFIG_DIR` / `LIBRARIAN_DATA_DIR` move the two folders; `LIBRARIAN_HOME` replaces the home folder for everything (tests use it, because `$HOME` is ignored on Windows). Any of the three set to an empty string is an error (exit 1), never a fallback to the real home folder.
 
 ### Content hashes
 
