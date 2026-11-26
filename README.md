@@ -65,8 +65,9 @@ librarian new skill deploy-notes -d "Write deploy notes from the git log. Use wh
 librarian save                                   # commit your config (and push it, once it has a remote)
 ```
 
-`init` also prints a hook snippet for Claude Code that warns at session start when a skill is out
-of date. See [Warn at session start](#warn-at-session-start-claude-code).
+Using Claude Code? Run `librarian claude-settings --apply` once. It adds a hook that warns at
+session start when a skill is out of date, and lets agents run librarian under Claude Code's Bash
+sandbox. See [Claude Code settings](#claude-code-settings).
 
 If Claude Code already loads the TechGuys marketplace as a native plugin, keep Claude out of that
 source so it isn't installed twice: `--targets cursor`.
@@ -177,10 +178,11 @@ spurious diffs.
 | `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
-| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost |
+| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, a Claude Code sandbox that blocks librarian |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
+| `librarian claude-settings [--apply]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. See [Claude Code settings](#claude-code-settings) |
 
 Usage comes from local logs only: Claude Code transcripts in `~/.claude/projects` and Codex
 sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is sent
@@ -196,24 +198,30 @@ anywhere.
 
 `--json` works on every command except `init` and `rules`.
 
-### Warn at session start (Claude Code)
+### Claude Code settings
 
-Merge this into `~/.claude/settings.json` (`%USERPROFILE%\.claude\settings.json` on Windows). The
-same command works in every shell:
+`librarian claude-settings` shows what librarian needs in Claude Code's user settings,
+`~/.claude/settings.json` (`%USERPROFILE%\.claude\settings.json` on Windows), and changes
+nothing. `librarian claude-settings --apply` adds what is missing:
 
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "librarian status --warn" }] }
-    ]
-  }
-}
-```
+| Key | Adds | Why |
+|---|---|---|
+| `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale |
+| `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
+| `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
+| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save` | no prompt for the everyday commands |
+| `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
 
-It checks only local state, so it is instant. To also check upstream for new commits (one network
-call per source at every session start), use `librarian status --warn --remote`. Cursor has no
-equivalent hook, so run `librarian doctor` there.
+It only adds entries: existing ones are never changed or removed, and a second run leaves the file
+byte-identical. It creates the file if it is missing, refuses a file that is not valid JSON (exit 1,
+nothing written), and copies the old file to `settings.json.librarian-bak` before writing. Claude
+Code cannot change its own settings from inside the sandbox, so run `--apply` yourself in a
+terminal (or approve the prompt). `librarian doctor` warns when the sandbox is on and does not
+exclude librarian.
+
+The hook checks only local state, so it is instant. To also check upstream for new commits (one
+network call per source at every session start), change it to `librarian status --warn --remote`.
+Cursor has no equivalent hook, so run `librarian doctor` there.
 
 ### Limits `doctor` checks, and where they come from
 

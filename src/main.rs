@@ -19,7 +19,7 @@ use the_librarian::paths::{LibrarianPaths, canonicalize, looks_like_local_path};
 use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
 use the_librarian::sync::{SyncOptions, SyncReport};
-use the_librarian::{explain, git, output, scaffold, stats, status, sync};
+use the_librarian::{claude_settings, explain, git, output, scaffold, stats, status, sync};
 
 fn main() -> ExitCode {
     match run() {
@@ -81,6 +81,7 @@ fn run() -> Result<ExitCode> {
         Commands::Explain { name, days, json } => cmd_explain(&paths, &name, days, json),
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
         Commands::Rules { target } => cmd_rules(&paths, target),
+        Commands::ClaudeSettings { apply, json } => cmd_claude_settings(&paths, apply, json),
     }
 }
 
@@ -135,8 +136,6 @@ fn point_librarian_source_at_this_clone(paths: &LibrarianPaths) -> Result<()> {
     }
     Ok(())
 }
-
-const SESSION_HOOK: &str = r#"{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "librarian status --warn" } ] } ] } }"#;
 
 fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: bool) -> Result<ExitCode> {
     let config_path = paths.config_file();
@@ -217,8 +216,10 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
     if remote.is_none() {
         println!("  librarian init --remote <your private repo URL>                            # back it up / use it on other machines");
     }
-    println!("\nOptional, warn at each Claude Code session start when something is stale; merge into ~/.claude/settings.json:");
-    println!("  {SESSION_HOOK}");
+    println!("\nOptional, for Claude Code: a SessionStart hook that warns when something is stale, and settings so");
+    println!("librarian works under its Bash sandbox without a prompt on every call:");
+    println!("  librarian claude-settings           # show what it would add to ~/.claude/settings.json");
+    println!("  librarian claude-settings --apply   # add it (only adds; backs the file up first)");
     Ok(code)
 }
 
@@ -778,6 +779,16 @@ fn cmd_explain(paths: &LibrarianPaths, name: &str, days: u32, json: bool) -> Res
         print_json(&e)?;
     } else {
         output::print_explain(&e);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, json: bool) -> Result<ExitCode> {
+    let report = claude_settings::run(paths, apply)?;
+    if json {
+        print_json(&report)?;
+    } else {
+        output::print_claude_settings(&report);
     }
     Ok(ExitCode::SUCCESS)
 }

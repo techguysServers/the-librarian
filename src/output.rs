@@ -563,3 +563,39 @@ pub fn print_stats(r: &crate::stats::StatsReport) {
         "Tokens are estimates (about 4 characters per token). The listing is paid in every session; a SKILL.md body only when the skill loads.\nClaude Code also lists built-in and claude.ai skills that are not on disk; `/context` in Claude Code shows its full listing.".dimmed()
     );
 }
+
+pub fn print_claude_settings(report: &crate::claude_settings::Report) {
+    let file = report.settings_file.display();
+    let print = |entries: &[crate::claude_settings::Entry]| {
+        let width = entries.iter().map(|e| e.key.len()).max().unwrap_or(0);
+        for e in entries {
+            println!("  {:width$}  {}", e.key.dimmed(), e.value);
+        }
+    };
+    if !report.added.is_empty() {
+        let title = match (report.applied, report.created) {
+            (true, true) => format!("Created {file} with:"),
+            (true, false) => format!("Added to {file}:"),
+            (false, _) => format!("Would add to {file}:"),
+        };
+        println!("{}", title.bold());
+        print(&report.added);
+    }
+    if !report.present.is_empty() {
+        if !report.added.is_empty() {
+            println!();
+        }
+        println!("{}", "Already present:".bold());
+        print(&report.present);
+    }
+    if let Some(bak) = &report.backup {
+        println!("\nBackup of the previous file: {}", bak.display());
+    }
+    if !report.changed {
+        println!("\n{} {file} already has everything; nothing to do.", "ok".green().bold());
+    } else if !report.applied {
+        println!("\nNothing written. `librarian claude-settings --apply` adds these (only adds; backs the file up first).");
+    } else {
+        println!("\nRestart Claude Code (or open /hooks) to pick up the changes.");
+    }
+}

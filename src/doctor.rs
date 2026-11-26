@@ -410,6 +410,13 @@ pub fn run_doctor(
             Some("paste the output of `librarian rules --target cursor` into Cursor Settings > Rules > User Rules".into()));
     }
 
+    // Claude Code's Bash sandbox: diff, status --remote and every sync fail inside it
+    if crate::claude_settings::sandbox_blocks_librarian(paths) {
+        out.push(Severity::Warn, "claude.sandbox", "~/.claude/settings.json", Some(Target::Claude),
+            "Claude Code's Bash sandbox is on and does not exclude librarian, so agents' librarian commands fail with \"Operation not permitted\" or ask for permission on every call",
+            Some("run `librarian claude-settings --apply`".into()));
+    }
+
     // Leftovers
     for target in Target::ALL {
         for dir in [Some(paths.target_skills_dir(target)), paths.target_commands_dir(target)].into_iter().flatten() {

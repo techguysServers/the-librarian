@@ -258,4 +258,18 @@ pub enum Commands {
         #[arg(long, default_value = "cursor")]
         target: Target,
     },
+
+    /// Show, or with --apply add, the Claude Code settings librarian needs in
+    /// ~/.claude/settings.json: the SessionStart hook (`librarian status --warn`), running
+    /// librarian outside the Bash sandbox, write access to its data folder, and permission rules
+    /// (everyday commands allowed; add, remove, init, --force and --apply ask first). Only adds
+    /// entries, never changes or removes any; backs the file up first
+    ClaudeSettings {
+        /// Write the missing entries (without it, nothing is written)
+        #[arg(long)]
+        apply: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }

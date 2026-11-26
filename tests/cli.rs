@@ -109,7 +109,8 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(cfg.join(".git").is_dir() && cfg.join(".gitattributes").is_file());
     assert!(h.join(".claude/skills/librarian/SKILL.md").is_file(), "{out}");
-    assert!(out.contains("librarian status --warn"), "prints the hook snippet: {out}");
+    assert!(out.contains("librarian claude-settings --apply"), "points at claude-settings: {out}");
+    assert!(!h.join(".claude/settings.json").exists(), "init never applies it");
 
     let repo = tempdir().unwrap();
     create_marketplace(repo.path());
@@ -237,4 +238,75 @@ fn empty_path_variables_are_refused_instead_of_using_the_real_home() {
         assert!(stderr.contains(&format!("{var} is set but empty")), "{var}: {stderr}");
     }
     assert!(!h.join(".config").exists(), "nothing may be written");
+}
+
+#[test]
+fn claude_settings_prints_applies_and_is_idempotent() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let settings = h.join(".claude/settings.json");
+
+    // init points at the command but never applies it.
+    let (code, out, _) = librarian(h, &["init", "--no-git"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("librarian claude-settings --apply"), "{out}");
+    assert!(!settings.exists());
+
+    // Print only: lists everything, writes nothing.
+    let (code, out, err) = librarian(h, &["claude-settings"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Would add to") && out.contains("Bash(librarian sync *--force*)"), "{out}");
+    assert!(out.contains("Nothing written."), "{out}");
+    assert!(!settings.exists());
+
+    // Sandbox on, librarian not excluded: doctor warns.
+    write(&settings, "{\n  \"sandbox\": { \"enabled\": true },\n  \"permissions\": { \"deny\": [\"Bash(rm *)\"] }\n}\n");
+    let (_, doctor, _) = librarian(h, &["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["code"] == "claude.sandbox").expect("claude.sandbox finding");
+    assert_eq!(finding["severity"], "warn");
+    assert_eq!(finding["hint"], "run `librarian claude-settings --apply`");
+
+    let (code, out, err) = librarian(h, &["claude-settings", "--apply"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Added to"), "{out}");
+    let applied = fs::read_to_string(&settings).unwrap();
+    let s: serde_json::Value = serde_json::from_str(&applied).unwrap();
+    assert_eq!(s["permissions"]["deny"][0], "Bash(rm *)");
+    assert_eq!(s["sandbox"]["excludedCommands"][0], "librarian *");
+    assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], "librarian status --warn");
+    assert!(h.join(".claude/settings.json.librarian-bak").is_file());
+    assert!(!librarian(h, &["doctor"]).1.contains("claude.sandbox"));
+
+    // Second run: a no-op that leaves the file byte-identical.
+    let (code, out, _) = librarian(h, &["claude-settings", "--apply", "--json"]);
+    assert_eq!(code, 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["added"].as_array().unwrap().len(), 0);
+    assert!(report["present"].as_array().unwrap().iter().any(|e| e["key"] == "permissions.ask" && e["value"] == "Bash(librarian add *)"));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), applied);
+
+    // Invalid JSON: exit 1, nothing written.
+    fs::write(&settings, "{ nope").unwrap();
+    let (code, _, err) = librarian(h, &["claude-settings", "--apply"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("not valid JSON"), "{err}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{ nope");
+}
+
+#[test]
+fn claude_settings_json_without_apply_writes_nothing() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let (code, out, err) = librarian(h, &["claude-settings", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["applied"], false);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["created"], true);
+    let added = report["added"].as_array().unwrap();
+    assert!(added.iter().any(|e| e["key"] == "sandbox.filesystem.allowWrite"
+        && e["value"].as_str().unwrap().ends_with("librarian")));
+    assert!(!h.join(".claude/settings.json").exists());
 }

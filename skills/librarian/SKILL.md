@@ -50,6 +50,8 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 
 Report findings in plain words and quote the hint `doctor` gives.
 
+Sandbox "Operation not permitted": ask the user to run `librarian claude-settings --apply`, do not retry outside the sandbox. Do not pipe `sync`, `update`, `save`, `new`, `adopt`; use `--json`.
+
 ## Ask first
 
 Do not run these without the user's go-ahead; they change files in every CLI folder or publish:
