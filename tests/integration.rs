@@ -96,19 +96,11 @@ fn end_to_end_marketplace_sync_status_drift_update_and_prune() {
     fs::create_dir_all(paths.claude_installed_plugins_file().parent().unwrap()).unwrap();
     fs::write(
         paths.claude_installed_plugins_file(),
-        format!(
-            r#"{{
-  "version": 2,
-  "plugins": {{
-    "engineering@techguys": [{{
-      "installPath": "{}",
-      "gitCommitSha": "{}"
-    }}]
-  }}
-}}"#,
-            claude_cache.display(),
-            initial_sha
-        ),
+        serde_json::json!({
+            "version": 2,
+            "plugins": { "engineering@techguys": [{ "installPath": claude_cache, "gitCommitSha": initial_sha }] }
+        })
+        .to_string(),
     )
     .unwrap();
 
@@ -300,11 +292,11 @@ fn detects_unmanaged_conflict_and_claude_duplicate() {
     fs::create_dir_all(paths.claude_installed_plugins_file().parent().unwrap()).unwrap();
     fs::write(
         paths.claude_installed_plugins_file(),
-        format!(
-            r#"{{"version":2,"plugins":{{"engineering@techguys":[{{"installPath":"{}","gitCommitSha":"{}"}}]}}}}"#,
-            claude_cache.display(),
-            sha
-        ),
+        serde_json::json!({
+            "version": 2,
+            "plugins": { "engineering@techguys": [{ "installPath": claude_cache, "gitCommitSha": sha }] }
+        })
+        .to_string(),
     )
     .unwrap();
 
