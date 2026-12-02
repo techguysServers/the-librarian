@@ -5,7 +5,10 @@
 //! `status --remote` write their git cache to the data dir, and `sync`, `update`, `save` write
 //! into `~/.claude/skills` and the like, which Claude Code always write-protects. So librarian
 //! runs outside the sandbox (`sandbox.excludedCommands`), the data dir is writable for whatever
-//! still runs inside it, and permission rules stop the prompt on every call.
+//! still runs inside it, and permission rules stop the prompt on every call. The librarian skill
+//! also has agents edit files under the config folder (`personal/`) with Claude Code's file
+//! tools, which `permissions.blockWritesOutsideWorkingDirectories` refuses outside the session's
+//! working folders, so the config folder goes in `permissions.additionalDirectories`.
 //!
 //! Permission rule syntax, from https://code.claude.com/docs/en/permissions (read 2026-11):
 //! * "A `*` in a Bash rule matches any text, including spaces" and "A `*` can go anywhere in the
@@ -85,11 +88,12 @@ pub struct Report {
 }
 
 /// Every entry, in the order they are added.
-pub fn wanted(data_dir: &str) -> Vec<Entry> {
+pub fn wanted(data_dir: &str, config_dir: &str) -> Vec<Entry> {
     let mut out = vec![
         Entry { key: "hooks.SessionStart", value: HOOK_COMMAND.into() },
         Entry { key: "sandbox.excludedCommands", value: EXCLUDED_COMMAND.into() },
         Entry { key: "sandbox.filesystem.allowWrite", value: data_dir.into() },
+        Entry { key: "permissions.additionalDirectories", value: config_dir.into() },
     ];
     for cmd in ALLOW_COMMANDS {
         out.push(Entry { key: "permissions.allow", value: format!("Bash(librarian {cmd} *)") });
@@ -106,18 +110,24 @@ pub fn wanted(data_dir: &str) -> Vec<Entry> {
 
 /// The data dir as an absolute path (it may not exist yet, so no canonicalize).
 pub fn data_dir_string(paths: &LibrarianPaths) -> String {
-    std::path::absolute(&paths.data_dir)
-        .unwrap_or_else(|_| paths.data_dir.clone())
-        .to_string_lossy()
-        .into_owned()
+    absolute_string(&paths.data_dir)
+}
+
+/// The config dir as an absolute path.
+pub fn config_dir_string(paths: &LibrarianPaths) -> String {
+    absolute_string(&paths.config_dir)
+}
+
+fn absolute_string(dir: &Path) -> String {
+    std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned()
 }
 
 /// Add every missing entry to `root`. Returns (added, already present). Existing entries are
 /// never changed or removed. A key with an unexpected type is an error; `root` may then be
 /// partly changed, so the caller must discard it.
-pub fn merge(root: &mut Value, data_dir: &str) -> Result<(Vec<Entry>, Vec<Entry>)> {
+pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str) -> Result<(Vec<Entry>, Vec<Entry>)> {
     let (mut added, mut present) = (Vec::new(), Vec::new());
-    for entry in wanted(data_dir) {
+    for entry in wanted(data_dir, config_dir) {
         let is_new = if entry.key == "hooks.SessionStart" {
             add_hook(root)?
         } else {
@@ -197,7 +207,7 @@ pub fn run(paths: &LibrarianPaths, apply: bool) -> Result<Report> {
     let existing = read_settings(&file)?;
     let created = existing.is_none();
     let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
-    let (added, present) = merge(&mut root, &data_dir_string(paths))
+    let (added, present) = merge(&mut root, &data_dir_string(paths), &config_dir_string(paths))
         .with_context(|| format!("Cannot add librarian's settings to {} (nothing was written)", file.display()))?;
     let changed = !added.is_empty();
     let mut backup = None;
@@ -258,6 +268,33 @@ pub fn sandbox_blocks_librarian(paths: &LibrarianPaths) -> bool {
         .is_some_and(|list| list.iter().filter_map(Value::as_str).any(excludes_librarian))
 }
 
+/// For `doctor`: Claude Code's file tools refuse writes outside the working folders
+/// (`permissions.blockWritesOutsideWorkingDirectories: true`) and no
+/// `permissions.additionalDirectories` entry covers the config folder, so an agent cannot edit a
+/// personal skill. False when the file is missing or unreadable.
+pub fn file_tools_block_config(paths: &LibrarianPaths) -> bool {
+    let Ok(Some(settings)) = read_settings(&settings_file(paths)) else { return false };
+    let permissions = &settings["permissions"];
+    if permissions["blockWritesOutsideWorkingDirectories"] != Value::Bool(true) {
+        return false;
+    }
+    let config = std::path::absolute(&paths.config_dir).unwrap_or_else(|_| paths.config_dir.clone());
+    !permissions["additionalDirectories"].as_array().is_some_and(|list| {
+        list.iter().filter_map(Value::as_str).any(|dir| {
+            let dir = dir.trim_end_matches(['/', '\\']);
+            let dir = if dir == "~" {
+                paths.home_dir.clone()
+            } else if dir.starts_with("~/") || dir.starts_with("~\\") || Path::new(dir).is_absolute() {
+                paths.resolve_user_path(dir)
+            } else {
+                // Relative entries depend on the session's folder: they never reliably cover it.
+                return false;
+            };
+            config.starts_with(dir)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,7 +325,7 @@ mod tests {
         let (_home, paths) = setup();
         let report = run(&paths, false).unwrap();
         assert!(report.changed && report.created && !report.applied);
-        assert_eq!(report.added.len(), wanted("x").len());
+        assert_eq!(report.added.len(), wanted("x", "y").len());
         assert!(!settings_file(&paths).exists());
     }
 
@@ -302,6 +339,7 @@ mod tests {
         assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["type"], "command");
         assert_eq!(strings(&s["sandbox"]["excludedCommands"]), vec!["librarian *"]);
         assert_eq!(strings(&s["sandbox"]["filesystem"]["allowWrite"]), vec![data_dir_string(&paths)]);
+        assert_eq!(strings(&s["permissions"]["additionalDirectories"]), vec![config_dir_string(&paths)]);
         let allow = strings(&s["permissions"]["allow"]);
         assert!(allow.contains(&"Bash(librarian status *)") && allow.contains(&"Bash(librarian save *)"));
         let ask = strings(&s["permissions"]["ask"]);
@@ -327,7 +365,7 @@ mod tests {
         let bak = fs::read(backup_file(&settings_file(&paths))).unwrap();
         let report = run(&paths, true).unwrap();
         assert!(!report.changed && report.added.is_empty() && report.backup.is_none());
-        assert_eq!(report.present.len(), wanted("x").len());
+        assert_eq!(report.present.len(), wanted("x", "y").len());
         assert_eq!(fs::read(settings_file(&paths)).unwrap(), first);
         assert_eq!(fs::read(backup_file(&settings_file(&paths))).unwrap(), bak, "backup untouched");
     }
@@ -422,6 +460,27 @@ mod tests {
         for ok in ["librarian *", "librarian:*", "librarian", "*"] {
             write(&paths, &format!(r#"{{ "sandbox": {{ "enabled": true, "excludedCommands": ["{ok}"] }} }}"#));
             assert!(!sandbox_blocks_librarian(&paths), "{ok}");
+        }
+    }
+
+    #[test]
+    fn detects_file_tools_that_cannot_write_the_config_folder() {
+        let (home, paths) = setup();
+        let h = home.path().to_string_lossy().into_owned();
+        assert!(!file_tools_block_config(&paths), "no settings file");
+        write(&paths, r#"{ "permissions": { "additionalDirectories": [] } }"#);
+        assert!(!file_tools_block_config(&paths), "writes outside are not blocked");
+        write(&paths, r#"{ "permissions": { "blockWritesOutsideWorkingDirectories": true } }"#);
+        assert!(file_tools_block_config(&paths));
+        for miss in ["~/.config/librarian-old", "~/papercuts", ".config/librarian"] {
+            write(&paths, &format!(r#"{{ "permissions": {{ "blockWritesOutsideWorkingDirectories": true, "additionalDirectories": ["{miss}"] }} }}"#));
+            assert!(file_tools_block_config(&paths), "{miss}");
+        }
+        let absolute = config_dir_string(&paths).replace('\\', "/");
+        for ok in ["~/.config/librarian", "~/.config/librarian/", "~/.config", "~", absolute.as_str(), h.as_str()] {
+            let ok = ok.replace('\\', "/");
+            write(&paths, &format!(r#"{{ "permissions": {{ "blockWritesOutsideWorkingDirectories": true, "additionalDirectories": ["{ok}"] }} }}"#));
+            assert!(!file_tools_block_config(&paths), "{ok}");
         }
     }
 }

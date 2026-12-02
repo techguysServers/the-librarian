@@ -261,7 +261,8 @@ pub enum Commands {
 
     /// Show, or with --apply add, the Claude Code settings librarian needs in
     /// ~/.claude/settings.json: the SessionStart hook (`librarian status --warn`), running
-    /// librarian outside the Bash sandbox, write access to its data folder, and permission rules
+    /// librarian outside the Bash sandbox, write access to its data folder, the config folder as
+    /// an additional directory (so file tools can edit personal skills), and permission rules
     /// (everyday commands allowed; add, remove, init, --force and --apply ask first). Only adds
     /// entries, never changes or removes any; backs the file up first
     ClaudeSettings {
