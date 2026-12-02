@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
@@ -26,6 +26,9 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{} {:#}", "error:".red().bold(), err);
+            if output::is_permission_error(&err) {
+                eprintln!("{} {}", "hint:".cyan().bold(), output::PERMISSION_HINT);
+            }
             ExitCode::FAILURE
         }
     }
@@ -162,7 +165,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
             config_path.display()
         );
     }
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     if fresh {
         let mut body = starter_toml().to_string();
         if let Some(clone) = librarian_clone() {
@@ -173,7 +176,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
                  [[sources]]\nname = \"librarian\"\npath = {path}\nskills = [\"librarian\"]\n"
             ));
         }
-        fs::write(&config_path, body)?;
+        fs::write(&config_path, body).with_context(|| format!("Failed to write {}", config_path.display()))?;
         println!("Created {}", config_path.display());
     }
 
@@ -182,7 +185,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
         // Store and check out personal content with \n endings on every OS.
         let attrs = dir.join(".gitattributes");
         if !attrs.exists() {
-            fs::write(&attrs, "* text=auto eol=lf\n")?;
+            fs::write(&attrs, "* text=auto eol=lf\n").with_context(|| format!("Failed to write {}", attrs.display()))?;
         }
         println!("Made {} a git repo: `librarian save` commits (and pushes) your skills.", dir.display());
     }

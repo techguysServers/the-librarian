@@ -79,6 +79,7 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 - `sync` never overwrites a `drifted` (locally edited) managed file/directory unless `--force` is passed.
 - `sync` only prunes files/directories recorded in `state.json` (and skips pruning if locally drifted unless `--force`).
 - Commands that sync (`sync`, `update`, `add`, `remove`, `adopt`, `new --sync`, `save`) exit 2 when they skipped a drifted or unmanaged item (not in dry runs), 1 on errors, 0 otherwise.
+- An error prints `error: <message>` on stderr, naming the file or folder that could not be written (for git, the folder it ran in). When the OS refused access (EPERM or EACCES, or `Operation not permitted` / `Permission denied` in git's output, but not ssh's `Permission denied (publickey)`), one more line follows: ``hint: if this runs inside Claude Code's sandbox, run `librarian claude-settings --apply` in a terminal; otherwise check the permissions of the path above``. The exit code stays 1.
 - Skill installs replace the folder by delete + rename from a staging folder, retried briefly (Windows can hold files open).
 - An unmanaged copy identical to what would be installed is adopted; an unmanaged copy identical to the untranslated source is adopted and translated. Anything else is a `conflict` until `adopt` or `--force`.
 - A sync that changes nothing leaves `librarian.lock` byte-identical (`resolved_at` only moves when the commit or artifacts change).

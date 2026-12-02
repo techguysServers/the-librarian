@@ -10,15 +10,18 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // Name the folder git ran in: its own messages often give paths relative to it
+    // (`.git/index.lock`).
+    let place = cwd.map(|d| format!(" in {}", d.display())).unwrap_or_default();
     let output = cmd
         .output()
-        .with_context(|| format!("Failed to execute `git {}`", args.join(" ")))?;
+        .with_context(|| format!("Failed to execute `git {}`{place}", args.join(" ")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!("`git {}` failed: {}", args.join(" "), detail);
+        bail!("`git {}` failed{place}: {}", args.join(" "), detail);
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -49,7 +52,7 @@ pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let dest_str = dest
         .to_str()

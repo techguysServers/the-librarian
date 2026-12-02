@@ -219,7 +219,8 @@ nothing written), and copies the old file to `settings.json.librarian-bak` befor
 Code cannot change its own settings from inside the sandbox, so run `--apply` yourself in a
 terminal (or approve the prompt). `librarian doctor` warns when the sandbox is on and does not
 exclude librarian, and when file writes outside the working folders are blocked and the config
-folder is not listed.
+folder is not listed. Until then, a write the sandbox blocks fails with exit code 1 and an error
+that names the path, followed by a `hint:` line that points at `librarian claude-settings --apply`.
 
 The hook checks only local state, so it is instant. To also check upstream for new commits (one
 network call per source at every session start), change it to `librarian status --warn --remote`.
