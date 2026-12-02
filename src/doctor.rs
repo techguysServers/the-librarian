@@ -416,6 +416,12 @@ pub fn run_doctor(
             "Claude Code's Bash sandbox is on and does not exclude librarian, so agents' librarian commands fail with \"Operation not permitted\" or ask for permission on every call",
             Some("run `librarian claude-settings --apply`".into()));
     }
+    // Claude Code's file tools: the skill has agents edit personal skills under the config folder
+    if crate::claude_settings::file_tools_block_config(paths) {
+        out.push(Severity::Warn, "claude.file-tools", "~/.claude/settings.json", Some(Target::Claude),
+            "Claude Code blocks file writes outside the working folders and does not list librarian's config folder, so agents cannot edit personal skills",
+            Some("run `librarian claude-settings --apply`".into()));
+    }
 
     // Leftovers
     for target in Target::ALL {

@@ -178,7 +178,7 @@ spurious diffs.
 | `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
-| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, a Claude Code sandbox that blocks librarian |
+| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
@@ -209,6 +209,7 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale |
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
+| `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
 | `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save` | no prompt for the everyday commands |
 | `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
 
@@ -217,7 +218,8 @@ byte-identical. It creates the file if it is missing, refuses a file that is not
 nothing written), and copies the old file to `settings.json.librarian-bak` before writing. Claude
 Code cannot change its own settings from inside the sandbox, so run `--apply` yourself in a
 terminal (or approve the prompt). `librarian doctor` warns when the sandbox is on and does not
-exclude librarian.
+exclude librarian, and when file writes outside the working folders are blocked and the config
+folder is not listed.
 
 The hook checks only local state, so it is instant. To also check upstream for new commits (one
 network call per source at every session start), change it to `librarian status --warn --remote`.

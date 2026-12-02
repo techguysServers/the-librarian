@@ -260,10 +260,14 @@ fn claude_settings_prints_applies_and_is_idempotent() {
     assert!(!settings.exists());
 
     // Sandbox on, librarian not excluded: doctor warns.
-    write(&settings, "{\n  \"sandbox\": { \"enabled\": true },\n  \"permissions\": { \"deny\": [\"Bash(rm *)\"] }\n}\n");
+    write(&settings, "{\n  \"sandbox\": { \"enabled\": true },\n  \"permissions\": { \"deny\": [\"Bash(rm *)\"], \"blockWritesOutsideWorkingDirectories\": true }\n}\n");
     let (_, doctor, _) = librarian(h, &["doctor", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&doctor).unwrap();
     let finding = report["findings"].as_array().unwrap().iter().find(|f| f["code"] == "claude.sandbox").expect("claude.sandbox finding");
+    assert_eq!(finding["severity"], "warn");
+    assert_eq!(finding["hint"], "run `librarian claude-settings --apply`");
+    // File tools blocked outside the working folders, config folder not listed: doctor warns.
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["code"] == "claude.file-tools").expect("claude.file-tools finding");
     assert_eq!(finding["severity"], "warn");
     assert_eq!(finding["hint"], "run `librarian claude-settings --apply`");
 
@@ -276,7 +280,9 @@ fn claude_settings_prints_applies_and_is_idempotent() {
     assert_eq!(s["sandbox"]["excludedCommands"][0], "librarian *");
     assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], "librarian status --warn");
     assert!(h.join(".claude/settings.json.librarian-bak").is_file());
-    assert!(!librarian(h, &["doctor"]).1.contains("claude.sandbox"));
+    assert!(s["permissions"]["additionalDirectories"][0].as_str().unwrap().ends_with("librarian"));
+    let (_, doctor, _) = librarian(h, &["doctor"]);
+    assert!(!doctor.contains("claude.sandbox") && !doctor.contains("claude.file-tools"), "{doctor}");
 
     // Second run: a no-op that leaves the file byte-identical.
     let (code, out, _) = librarian(h, &["claude-settings", "--apply", "--json"]);
