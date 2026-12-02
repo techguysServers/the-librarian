@@ -47,8 +47,8 @@ librarian --version
 `cargo install` puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows).
 rustup adds that folder to your PATH; open a new terminal if `librarian` is not found.
 
-**Keep the clone.** `librarian init` installs the clone's `skills/librarian` skill, which teaches
-your agents these commands. To update:
+The `librarian` skill, which teaches your agents these commands, is built into the binary:
+`librarian sync` installs it on every machine. To update librarian and the skill, in the clone:
 
 ```bash
 git pull
@@ -74,9 +74,9 @@ source so it isn't installed twice: `--targets cursor`.
 
 ## Working with an agent
 
-Once `init` has run, every agent has the `librarian` skill. You can ask things like "make me a
-skill that writes deploy notes", "copy the team's `pr` skill and make it shorter", or "why isn't
-my skill loading?". The agent then runs this loop:
+Once `init` (or any `sync`) has run, every agent has the `librarian` skill. You can ask things
+like "make me a skill that writes deploy notes", "copy the team's `pr` skill and make it
+shorter", or "why isn't my skill loading?". The agent then runs this loop:
 
 | Step | Command |
 |---|---|
@@ -89,6 +89,12 @@ my skill loading?". The agent then runs this loop:
 
 All commands work without prompts. Most take `--json`, and the exit codes are listed under
 [Exit codes](#exit-codes).
+
+The skill comes from the binary, not from your config, so it does not matter how librarian was
+installed or where this repo was cloned. It is tracked like any other skill: `sync` will not
+overwrite an edited copy. A source in `librarian.toml` named `librarian`, or one that provides a
+skill or command named `librarian`, replaces it. To leave it out, add `librarian_skill = false`
+near the top of `librarian.toml`, before `[defaults]`; the next `sync` removes it.
 
 ## Your own skills, commands and rules
 
@@ -163,9 +169,10 @@ On another computer, after installing `librarian`:
 librarian init --remote git@github.com:<you>/librarian-config.git
 ```
 
-This clones your config and installs everything in it. It also points the `librarian` skill at
-that machine's clone of this repo, so a different user name or OS doesn't matter. Line endings
-are normalized (`.gitattributes`, and hashing ignores CRLF vs LF), so a Windows checkout never
+This clones your config and installs everything in it, the `librarian` skill included. A config
+saved by an older version may have a `librarian` source pointing at a clone of this repo: `init
+--remote` points it at this machine's clone, and `librarian remove librarian` switches to the
+built-in skill. Line endings are normalized (`.gitattributes`, and hashing ignores CRLF vs LF), so a Windows checkout never
 shows as changed.
 
 A sync that changes nothing leaves `librarian.lock` byte-identical, so machines don't produce
@@ -178,7 +185,7 @@ spurious diffs.
 | `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
-| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
+| `librarian doctor [--strict]` | A missing `librarian` skill, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
@@ -299,6 +306,7 @@ outside them is never touched. Installed copies have no plugin namespace, so plu
 | `~/.config/librarian/librarian.lock` | pinned commits, versions and content hashes (committed) |
 | `~/.config/librarian/personal/` | your own skills, commands and rules (committed) |
 | `~/.local/share/librarian/sources/` | cached git clones (not committed) |
+| `~/.local/share/librarian/builtin/` | the built-in `librarian` skill, written by `sync` (not committed) |
 | `~/.local/share/librarian/state.json` | what this machine installed, with hashes (not committed) |
 
 The same paths are used on Windows, under `%USERPROFILE%`. Environment variables:

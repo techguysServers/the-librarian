@@ -107,10 +107,12 @@ impl LibrarianPaths {
         self.sources_dir().join(source_name)
     }
 
-    /// Directory the Librarian reads a source from: the git cache for `repo` sources, or the
-    /// configured directory for local `path` sources.
+    /// Directory the Librarian reads a source from: the git cache for `repo` sources, the
+    /// configured directory for local `path` sources, the data dir's `builtin` folder for the
+    /// built-in `librarian` skill.
     pub fn source_dir(&self, source: &SourceConfig) -> PathBuf {
         match &source.path {
+            _ if source.builtin => self.data_dir.join("builtin"),
             Some(p) => self.resolve_user_path(p),
             None => self.source_repo_dir(&source.name),
         }

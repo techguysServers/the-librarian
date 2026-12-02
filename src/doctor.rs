@@ -113,9 +113,14 @@ pub fn run_doctor(
     for src in &config.sources {
         let dir = paths.source_dir(src);
         if !dir.exists() {
+            let hint = if src.is_local() && !src.builtin {
+                let instead = if src.name == crate::builtin::NAME { " to use the built-in `librarian` skill" } else { "" };
+                format!("fix its `path` in librarian.toml, or `librarian remove {}`{instead}", src.name)
+            } else {
+                "run `librarian sync` (git sources are cloned on sync)".into()
+            };
             out.push(Severity::Error, "source.missing", &src.name, None,
-                format!("source folder {} does not exist", dir.display()),
-                Some("run `librarian sync` (git sources are cloned on sync)".into()));
+                format!("source folder {} does not exist", dir.display()), Some(hint));
         }
         match lock.sources.get(&src.name) {
             None => out.push(Severity::Error, "source.unlocked", &src.name, None,
@@ -124,6 +129,13 @@ pub fn run_doctor(
                 "provides no skills, commands or rules (check its `plugins`/`skills` filters)", None),
             _ => {}
         }
+    }
+
+    // Configs from before the skill was built in get it on their next sync.
+    if crate::builtin::missing(config, lock) {
+        out.push(Severity::Warn, "librarian.skill-missing", "skill librarian", None,
+            "the `librarian` skill is not installed, so agents do not know librarian's commands",
+            Some("run `librarian sync`: it installs the copy built into librarian (`librarian_skill = false` in librarian.toml turns it off)".into()));
     }
 
     let plan = match plan_desired(paths, config, lock) {
@@ -337,7 +349,7 @@ pub fn run_doctor(
             let subject = format!("{} {}", row.kind, row.name);
             let (code, message, hint): (&'static str, String, Option<String>) = match cell.state {
                 CellState::Drifted => ("install.drifted", "edited locally; sync will not overwrite it".into(),
-                    Some(match (config.sources.iter().find(|s| s.name == row.source).is_some_and(|s| s.is_local()),
+                    Some(match (config.sources.iter().find(|s| s.name == row.source).is_some_and(|s| s.is_local() && !s.builtin),
                                 paths.artifact_path(*target, row.kind, &row.name)) {
                         (false, Some(p)) => format!(
                             "keep your edit as your own {kind}: `librarian new {kind} {name}-custom --from {}`, then `librarian sync --force` restores the original",

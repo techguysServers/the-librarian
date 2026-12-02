@@ -104,11 +104,12 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let h = home.path();
     let cfg = h.join(".config/librarian");
 
-    // init: git repo, LF attributes, and this clone's `librarian` skill installed.
+    // init: git repo, LF attributes, and the built-in `librarian` skill installed.
     let (code, out, err) = librarian(h, &["init"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(cfg.join(".git").is_dir() && cfg.join(".gitattributes").is_file());
     assert!(h.join(".claude/skills/librarian/SKILL.md").is_file(), "{out}");
+    assert!(!fs::read_to_string(cfg.join("librarian.toml")).unwrap().contains("\n[[sources]]"), "no machine path in the config");
     assert!(out.contains("librarian claude-settings --apply"), "points at claude-settings: {out}");
     assert!(!h.join(".claude/settings.json").exists(), "init never applies it");
 
@@ -180,9 +181,15 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let (code, out, err) = librarian(h, &["save", "-m", "tweak grilling-mine"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("Pushed"), "{out}");
-    // Written on another machine: the clone of the-librarian lived somewhere else.
+    // Saved by an older version on another machine: a `librarian` source points at the clone of
+    // the-librarian there. A config with a `librarian` source keeps using it.
     let mut config = the_librarian::config::Config::load(&cfg.join("librarian.toml")).unwrap();
-    config.sources.iter_mut().find(|s| s.name == "librarian").unwrap().path = Some("/elsewhere/the-librarian".into());
+    config.sources.push(the_librarian::config::SourceConfig {
+        name: "librarian".into(),
+        path: Some("/elsewhere/the-librarian".into()),
+        skills: vec!["librarian".into()],
+        ..Default::default()
+    });
     config.save(&cfg.join("librarian.toml")).unwrap();
     commit_all(&cfg, "from another machine");
     git(&cfg, &["push", "-q", "origin", "HEAD"]);
@@ -195,6 +202,79 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let restored = fs::read_to_string(home2.path().join(".claude/skills/grilling-mine/SKILL.md")).unwrap();
     assert!(restored.contains("Grill my plan."), "{restored}");
     assert!(home2.path().join(".cursor/skills/grilling/SKILL.md").is_file());
+    let lock2 = fs::read_to_string(home2.path().join(".config/librarian/librarian.lock")).unwrap();
+    assert!(lock2.contains("[sources.librarian]\nrepo = \"path:") && !lock2.contains("repo = \"builtin\""), "{lock2}");
+    assert!(home2.path().join(".claude/skills/librarian/SKILL.md").is_file());
+
+    // Removing that source hands over to the built-in skill, which stays installed.
+    let (code, out, err) = librarian(home2.path(), &["remove", "librarian"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("prune skill librarian"), "{out}");
+    assert!(home2.path().join(".claude/skills/librarian/SKILL.md").is_file());
+    let lock2 = fs::read_to_string(home2.path().join(".config/librarian/librarian.lock")).unwrap();
+    assert!(lock2.contains("[sources.librarian]\nrepo = \"builtin\""), "{lock2}");
+}
+
+/// Configs written before `init` added a `librarian` source, `init --remote` from a teammate's
+/// config, and binaries not built from a clone have no source for the `librarian` skill. `sync`
+/// installs the copy built into the binary, tracked like any other item.
+#[test]
+fn configs_without_a_librarian_source_get_the_built_in_skill() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let cfg = h.join(".config/librarian");
+    let toml_body = "version = 1\n\n[defaults]\ntargets = [\"claude\", \"cursor\"]\n";
+    write(&cfg.join("librarian.toml"), toml_body);
+    let doctor_finding = |h: &Path, code: &str| -> Option<serde_json::Value> {
+        let (_, out, _) = librarian(h, &["doctor", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v["findings"].as_array().unwrap().iter().find(|f| f["code"] == code).cloned()
+    };
+
+    // Before any sync, doctor says what is missing and the command that fixes it.
+    let finding = doctor_finding(h, "librarian.skill-missing").expect("librarian.skill-missing");
+    assert!(finding["hint"].as_str().unwrap().starts_with("run `librarian sync`"), "{finding}");
+
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let embedded = include_str!("../skills/librarian/SKILL.md");
+    for dir in [".claude/skills", ".cursor/skills"] {
+        assert_eq!(fs::read_to_string(h.join(dir).join("librarian/SKILL.md")).unwrap(), embedded, "{dir}");
+    }
+    let lock = fs::read_to_string(cfg.join("librarian.lock")).unwrap();
+    assert!(lock.contains("[sources.librarian]\nrepo = \"builtin\"\ncommit = \"local\""), "{lock}");
+    assert_eq!(fs::read_to_string(cfg.join("librarian.toml")).unwrap(), toml_body, "librarian.toml is not touched");
+    assert!(doctor_finding(h, "librarian.skill-missing").is_none());
+    let (code, out, _) = librarian(h, &["explain", "librarian"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("skill librarian  (librarian, "), "{out}");
+
+    // A no-op sync leaves librarian.lock byte-identical.
+    assert_eq!(librarian(h, &["sync"]).0, 0);
+    assert_eq!(fs::read_to_string(cfg.join("librarian.lock")).unwrap(), lock);
+
+    // An edited copy is left alone (exit 2) until --force, like any managed item.
+    fs::write(h.join(".cursor/skills/librarian/SKILL.md"), "edited").unwrap();
+    assert_eq!(librarian(h, &["sync"]).0, 2);
+    assert_eq!(librarian(h, &["sync", "--force"]).0, 0);
+    assert_eq!(fs::read_to_string(h.join(".cursor/skills/librarian/SKILL.md")).unwrap(), embedded);
+
+    // A source of your own that provides a `librarian` skill replaces the built-in one.
+    write(&cfg.join("personal/skills/librarian/SKILL.md"), "---\nname: librarian\ndescription: Mine.\n---\nMine\n");
+    let with_personal = format!("{toml_body}\n[[sources]]\nname = \"personal\"\npath = \"personal\"\n");
+    write(&cfg.join("librarian.toml"), &with_personal);
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(fs::read_to_string(h.join(".claude/skills/librarian/SKILL.md")).unwrap().contains("Mine"));
+    assert!(!fs::read_to_string(cfg.join("librarian.lock")).unwrap().contains("repo = \"builtin\""));
+
+    // Opting out removes it, and doctor stays quiet about it.
+    fs::remove_dir_all(cfg.join("personal/skills/librarian")).unwrap();
+    write(&cfg.join("librarian.toml"), &with_personal.replace("version = 1\n", "version = 1\nlibrarian_skill = false\n"));
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!h.join(".claude/skills/librarian").exists() && !h.join(".cursor/skills/librarian").exists());
+    assert!(doctor_finding(h, "librarian.skill-missing").is_none());
 }
 
 #[test]

@@ -255,7 +255,8 @@ pub fn plan_desired<'a>(
 
 /// Ensure every configured source is available and locked, either at its pinned commit
 /// (`update_sources = None`) or at the latest upstream commit (sources matching the filter; an
-/// empty filter means all). Local `path` sources are always re-read.
+/// empty filter means all). Local `path` sources are always re-read. The built-in `librarian`
+/// skill's entry is kept for `builtin::resolve`, which runs after this.
 pub fn resolve_sources(
     paths: &LibrarianPaths,
     config: &Config,
@@ -265,7 +266,8 @@ pub fn resolve_sources(
     let mut warnings = Vec::new();
 
     let active_names: BTreeSet<&str> = config.sources.iter().map(|s| s.name.as_str()).collect();
-    lock.sources.retain(|k, _| active_names.contains(k.as_str()));
+    lock.sources
+        .retain(|k, l| active_names.contains(k.as_str()) || l.repo == crate::builtin::ORIGIN);
 
     for source in &config.sources {
         let src_dir = paths.source_dir(source);
@@ -284,33 +286,31 @@ pub fn resolve_sources(
 
         let discovered = discover_source(&src_dir, source)?;
         warnings.extend(discovered.warnings);
-
-        let origin = source.origin();
-        // Keep the timestamp when nothing changed, so a no-op sync leaves librarian.lock
-        // byte-identical (it is committed and shared between machines).
-        let resolved_at = match lock.sources.get(&source.name) {
-            Some(prev)
-                if prev.commit == commit
-                    && prev.repo == origin
-                    && prev.artifacts == discovered.artifacts =>
-            {
-                prev.resolved_at
-            }
-            _ => Utc::now(),
-        };
-
-        lock.sources.insert(
-            source.name.clone(),
-            LockedSource {
-                repo: origin,
-                commit,
-                resolved_at,
-                artifacts: discovered.artifacts,
-            },
-        );
+        lock_source(lock, source, commit, discovered.artifacts);
     }
 
     Ok(warnings)
+}
+
+/// Record a resolved source in the lock. The timestamp is kept when nothing changed, so a no-op
+/// sync leaves librarian.lock byte-identical (it is committed and shared between machines).
+pub fn lock_source(
+    lock: &mut Lockfile,
+    source: &SourceConfig,
+    commit: String,
+    artifacts: Vec<LockedArtifact>,
+) {
+    let origin = source.origin();
+    let resolved_at = match lock.sources.get(&source.name) {
+        Some(prev) if prev.commit == commit && prev.repo == origin && prev.artifacts == artifacts => {
+            prev.resolved_at
+        }
+        _ => Utc::now(),
+    };
+    lock.sources.insert(
+        source.name.clone(),
+        LockedSource { repo: origin, commit, resolved_at, artifacts },
+    );
 }
 
 fn resolve_git_commit(
@@ -349,6 +349,8 @@ pub fn run_sync(
     opts: SyncOptions,
 ) -> Result<SyncReport> {
     let ctx = RefContext::from_lock(lock);
+    // Plan the built-in `librarian` skill when the lock has it, so it is never pruned.
+    let config = &crate::builtin::effective(config, lock);
     let plan = plan_desired(paths, config, lock)?;
     let mut report = SyncReport::new(opts.dry_run);
 

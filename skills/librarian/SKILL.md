@@ -10,7 +10,8 @@ metadata:
 `librarian` installs skills (`SKILL.md` folders), slash commands and rules into every CLI from one
 manifest, `~/.config/librarian/librarian.toml`. That folder is a git repo; the user's own content
 lives in `~/.config/librarian/personal/`. Commands never prompt; add `--json` when you need to
-reason over the result.
+reason over the result. This skill is built into `librarian`: `sync` installs it everywhere
+(`librarian_skill = false` in `librarian.toml` leaves it out).
 
 ## Make a skill (the loop)
 

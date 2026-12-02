@@ -16,6 +16,7 @@ use the_librarian::sync::{SyncActionKind, SyncOptions, resolve_sources, run_sync
 fn config_for(repo: &str, targets: Vec<Target>) -> Config {
     Config {
         version: 1,
+        librarian_skill: true,
         defaults: Defaults { targets: targets.clone() },
         sources: vec![SourceConfig {
             name: "tg".into(),

@@ -3,10 +3,10 @@
 This repo is the source of the `librarian` Rust CLI. `README.md` is the user guide and `SPEC.md`
 is the behavior contract.
 
-`skills/librarian/SKILL.md` is a **product file**: the skill `librarian init` installs into users'
-CLIs to teach their agents the commands. It is not guidance for working on this repo. Edit it
-when commands or flags change, and keep it short, because it is loaded in every session of every
-user.
+`skills/librarian/SKILL.md` is a **product file**: the skill built into the binary (`builtin.rs`)
+that `librarian sync` installs into users' CLIs to teach their agents the commands. It is not
+guidance for working on this repo. Edit it when commands or flags change, and keep it short,
+because it is loaded in every session of every user.
 
 ## Commands
 
@@ -68,3 +68,4 @@ CI (`.github/workflows/ci.yml`) runs clippy and the tests on macOS, Linux and Wi
 | `doctor.rs` | Health checks and their hints |
 | `explain.rs`, `stats.rs`, `inventory.rs`, `readers.rs`, `changes.rs` | `explain`, `stats`, skill measurements, which folders each CLI reads, `diff`/`update` changes |
 | `claude_plugins.rs` | Read-only view of Claude Code's native plugins |
+| `builtin.rs` | The `librarian` skill embedded in the binary, synced as a source named `librarian` |

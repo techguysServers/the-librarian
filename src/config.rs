@@ -96,6 +96,9 @@ impl fmt::Display for ArtifactKind {
 pub struct Config {
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Install the `librarian` skill built into the binary (`librarian_skill = false` turns it off).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub librarian_skill: bool,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
@@ -128,6 +131,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
@@ -150,18 +157,27 @@ pub struct SourceConfig {
     pub commands: bool,
     #[serde(default = "default_true")]
     pub rules: bool,
+    /// The `librarian` skill built into the binary (`builtin.rs`). Added in memory only, never
+    /// written to librarian.toml.
+    #[serde(skip)]
+    pub builtin: bool,
 }
 
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.
 pub const LOCAL_COMMIT: &str = "local";
 
 impl SourceConfig {
+    /// Not a git source: read as-is on every sync (a `path` source or the built-in one).
     pub fn is_local(&self) -> bool {
-        self.path.is_some()
+        self.path.is_some() || self.builtin
     }
 
-    /// The repo URL, or `path:<dir>` for local sources (stored in the lockfile).
+    /// The repo URL, `path:<dir>` for local sources, `builtin` for the built-in one (stored in the
+    /// lockfile).
     pub fn origin(&self) -> String {
+        if self.builtin {
+            return crate::builtin::ORIGIN.to_string();
+        }
         match &self.path {
             Some(p) => format!("path:{p}"),
             None => self.repo.clone(),
@@ -180,6 +196,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: 1,
+            librarian_skill: true,
             defaults: Defaults::default(),
             sources: Vec::new(),
         }
@@ -201,11 +218,13 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
+        let mut on_disk = self.clone();
+        on_disk.sources.retain(|s| !s.builtin);
+        on_disk.validate()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = toml::to_string_pretty(self).context("Failed to serialize librarian.toml")?;
+        let body = toml::to_string_pretty(&on_disk).context("Failed to serialize librarian.toml")?;
         fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))?;
         Ok(())
     }
@@ -260,6 +279,9 @@ impl Config {
 
 pub fn starter_toml() -> &'static str {
     r#"version = 1
+# `librarian sync` installs the `librarian` skill built into librarian, which teaches agents its
+# commands. Uncomment to leave it out:
+# librarian_skill = false
 
 [defaults]
 targets = ["claude", "cursor", "codex", "gemini"]
@@ -333,6 +355,23 @@ mod tests {
             normalize_repo_url("git@github.com:org/repo.git"),
             "git@github.com:org/repo.git"
         );
+    }
+
+    #[test]
+    fn builtin_source_and_default_opt_in_are_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("librarian.toml");
+        let mut config: Config = toml::from_str(starter_toml()).unwrap();
+        assert!(config.librarian_skill);
+        config.sources.push(crate::builtin::source());
+        config.save(&file).unwrap();
+        let body = fs::read_to_string(&file).unwrap();
+        assert!(!body.contains("librarian"), "{body}");
+
+        config.librarian_skill = false;
+        config.save(&file).unwrap();
+        assert!(fs::read_to_string(&file).unwrap().starts_with("version = 1\nlibrarian_skill = false\n"));
+        assert!(!Config::load(&file).unwrap().librarian_skill);
     }
 
     #[test]

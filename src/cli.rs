@@ -15,9 +15,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Set up ~/.config/librarian: a starter librarian.toml, a git repo for it, and this clone's
-    /// `librarian` skill so your agents know the commands. With --remote on a new machine, clone
-    /// your existing config repo instead and install everything in it.
+    /// Set up ~/.config/librarian: a starter librarian.toml, a git repo for it, and the `librarian`
+    /// skill built into librarian, so your agents know the commands. With --remote on a new
+    /// machine, clone your existing config repo instead and install everything in it.
     Init {
         /// Overwrite an existing librarian.toml
         #[arg(long)]
@@ -54,7 +54,8 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Materialize librarian.lock into all configured CLI folders
+    /// Materialize librarian.lock into all configured CLI folders, with the `librarian` skill built
+    /// into librarian (`librarian_skill = false` in librarian.toml leaves it out)
     Sync {
         /// Preview changes without writing files
         #[arg(short = 'n', long)]

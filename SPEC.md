@@ -12,6 +12,7 @@ Manage global AI agent skills (`SKILL.md`), workflow slash commands and always-o
 - `~/.config/librarian/librarian.toml` - Declarative manifest of git sources, plugin/skill filters, and target CLIs. Designed to live in a private git repository shared across computers.
 - `~/.config/librarian/librarian.lock` - Pinned commit SHAs, frontmatter versions, and content hashes for deterministic sync across machines. Committed alongside `librarian.toml`.
 - `~/.local/share/librarian/sources/<source-name>/` - Cached git clones managed via system `git`.
+- `~/.local/share/librarian/builtin/` - The built-in `librarian` skill, written by `sync`.
 - `~/.config/librarian/personal/` - Default local source for the user's own skills, commands and rules (`librarian new`, `librarian adopt`). Committed with the manifest.
 - `~/.local/share/librarian/state.json` - Per-machine ownership and installed-content hash registry (never committed).
 
@@ -27,7 +28,9 @@ All hashes are SHA-256 over file contents with `\r\n` normalized to `\n` (files 
 2. **Standard skill git repos** containing `skills/*/SKILL.md` (and optional `commands/*.md`, `rules/*.md`). Supports selecting specific skills via `skills = [...]`.
 3. **Local directories** (`path = "..."` instead of `repo`; relative paths resolve against the config dir; `~/`, `~\`, drive letters and UNC paths are recognized). Same layout as 2. Not pinned: the lockfile records `commit = "local"` and content hashes, and every `sync` re-reads the directory.
 
-`librarian init` adds a local source named `librarian` pointing at the clone the binary was built from (`CARGO_MANIFEST_DIR`, filtered to `skills = ["librarian"]`) when that clone still exists, and installs it. On `init --remote`, if that source's path does not exist on this machine, it is repointed at this machine's clone.
+**Built-in `librarian` skill.** `skills/librarian/SKILL.md` is compiled into the binary (`include_str!`). After the configured sources are resolved, every sync writes it to `~/.local/share/librarian/builtin/skills/librarian/` and locks it as a local source named `librarian` with `repo = "builtin"` and `commit = "local"`. It is never written to `librarian.toml`, installs to `[defaults].targets`, and is tracked like any other item (drift, `--force`, prune). It is left out, and pruned if installed, when `librarian.toml` sets the top-level `librarian_skill = false`, has a source named `librarian`, or has a source that provides a skill or command named `librarian`. `doctor` reports `librarian.skill-missing` (Warn, hint `librarian sync`) when it is wanted but not in `librarian.lock` yet.
+
+Configs written by older versions may have a local `librarian` source pointing at a clone of this repo. It works as before: on `init --remote`, if its path does not exist on this machine, it is repointed at the clone the binary was built from (`CARGO_MANIFEST_DIR`). `librarian remove librarian` hands its installs over to the built-in skill.
 
 Each source sets exactly one of `repo` or `path`. `commands = false` / `rules = false` skip those kinds.
 
@@ -90,9 +93,9 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 
 ### CLI Commands (v1.2)
 
-- `librarian init [--force] [--remote <url>] [--no-git]` - Starter `librarian.toml` with the `librarian` skill source, `git init` of the config folder, install of that skill, and a pointer to `claude-settings` (never applied by `init`). With `--remote` and an empty config folder: clone it and sync. With `--remote` on an existing setup: add `origin`.
+- `librarian init [--force] [--remote <url>] [--no-git]` - Starter `librarian.toml`, `git init` of the config folder, install of the built-in `librarian` skill, and a pointer to `claude-settings` (never applied by `init`). With `--remote` and an empty config folder: clone it and sync. With `--remote` on an existing setup: add `origin`.
 - `librarian status [--remote] [--all] [--check [--quiet]] [--warn] [--json]` - Skill, command & rule x CLI matrix. `--check` exits 1 when something is drifted, missing, outdated, in conflict, duplicated, behind in Claude's native plugin, or (with `--remote`) behind upstream. `--warn` prints one line on stdout when there is a problem (or an error) and always exits 0, for hooks. Annotated tags are compared by the commit they point to.
-- `librarian sync [--dry-run] [--force] [--json]` - Materialize `librarian.lock` into enabled CLI targets.
+- `librarian sync [--dry-run] [--force] [--json]` - Materialize `librarian.lock` into enabled CLI targets, with the built-in `librarian` skill.
 - `librarian update [source] [--dry-run] [--force] [--json]` - Fetch latest upstream commits, update `librarian.lock`, sync, and print what changed per item with the commits that touched it.
 - `librarian diff [source] [-p] [--json]` - What `update` would change, without changing anything.
 - `librarian add <repo|path> [--local] [--name ...] [--ref ...] [--plugin ...] [--skill ...] [--targets ...] [--no-commands] [--no-rules] [--json]` - Add a source, lock it, and sync.
