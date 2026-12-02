@@ -133,9 +133,14 @@ impl LibrarianPaths {
         self.data_dir.join("state.json")
     }
 
+    /// Claude Code's user folder (`~/.claude`).
+    pub fn claude_dir(&self) -> PathBuf {
+        self.home_dir.join(".claude")
+    }
+
     /// Claude Code's user settings (`~/.claude/settings.json`).
     pub fn claude_settings_file(&self) -> PathBuf {
-        self.home_dir.join(".claude").join("settings.json")
+        self.claude_dir().join("settings.json")
     }
 
     pub fn claude_installed_plugins_file(&self) -> PathBuf {

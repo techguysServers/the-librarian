@@ -404,3 +404,56 @@ fn a_folder_sync_cannot_write_is_named_with_a_sandbox_hint() {
     assert!(!err.contains("hint:"), "{err}");
     assert_eq!(librarian(h, &["sync"]).0, 0, "permissions restored");
 }
+
+#[test]
+fn sync_points_at_claude_settings_until_they_are_applied() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let lock = h.join(".config/librarian/librarian.lock");
+    let settings = h.join(".claude/settings.json");
+    let nudge = "warn: Claude Code is not set up for librarian (agents' librarian commands may fail in its sandbox); run `librarian claude-settings --apply`";
+    let sync_json = |h: &Path| -> serde_json::Value {
+        let (code, out, err) = librarian(h, &["sync", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("claude-settings"), "--json prints no text: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+
+    // No Claude Code: silent, although the sync itself creates ~/.claude/skills.
+    assert!(!h.join(".claude").exists());
+    assert_eq!(librarian(h, &["init"]).0, 0);
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(h.join(".claude/skills").is_dir());
+    assert!(!err.contains("claude-settings"), "{err}");
+    assert!(sync_json(h).get("claude_settings").is_none());
+
+    // Claude Code has run (it made ~/.claude/projects), no settings file: one line, nothing written.
+    fs::create_dir_all(h.join(".claude/projects")).unwrap();
+    let lock_before = fs::read(&lock).unwrap();
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("claude-settings")).collect();
+    assert_eq!(lines, [nudge], "{err}");
+    assert_eq!(fs::read(&lock).unwrap(), lock_before, "a no-op sync leaves the lock byte-identical");
+    assert!(!settings.exists(), "the nudge never writes");
+    let (code, _, err) = librarian(h, &["update"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(nudge), "{err}");
+
+    // --json: a field instead of the line.
+    let report = sync_json(h);
+    assert_eq!(report["claude_settings"]["reasons"], serde_json::json!(["not-set-up"]));
+    assert_eq!(report["claude_settings"]["message"].as_str().unwrap(), nudge.trim_start_matches("warn: "));
+    let (code, out, err) = librarian(h, &["save", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let saved: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(saved["sync"]["claude_settings"]["reasons"], serde_json::json!(["not-set-up"]));
+
+    // Applied: silent.
+    assert_eq!(librarian(h, &["claude-settings", "--apply"]).0, 0);
+    let (code, out, err) = librarian(h, &["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("claude-settings"), "{err}");
+    assert!(sync_json(h).get("claude_settings").is_none());
+}

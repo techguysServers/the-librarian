@@ -67,7 +67,8 @@ librarian save                                   # commit your config (and push 
 
 Using Claude Code? Run `librarian claude-settings --apply` once. It adds a hook that warns at
 session start when a skill is out of date, and lets agents run librarian under Claude Code's Bash
-sandbox. See [Claude Code settings](#claude-code-settings).
+sandbox. Until you do, `sync`, `update` and `save` remind you with one `warn:` line. See
+[Claude Code settings](#claude-code-settings).
 
 If Claude Code already loads the TechGuys marketplace as a native plugin, keep Claude out of that
 source so it isn't installed twice: `--targets cursor`.
@@ -221,6 +222,14 @@ terminal (or approve the prompt). `librarian doctor` warns when the sandbox is o
 exclude librarian, and when file writes outside the working folders are blocked and the config
 folder is not listed. Until then, a write the sandbox blocks fails with exit code 1 and an error
 that names the path, followed by a `hint:` line that points at `librarian claude-settings --apply`.
+
+`sync`, `update` and `save` print one `warn:` line pointing at `--apply` when Claude is a target,
+Claude Code is in use (`~/.claude` holds more than the `skills`, `commands` and `rules` folders
+librarian creates), and its settings either block librarian (one of the two `doctor` cases) or
+hold none of the entries above (a missing file counts). If you applied once and then removed an
+entry, you are not reminded. With `--json` the warning is a `claude_settings` field instead
+(`reasons`: `sandbox`, `file-tools`, `not-set-up`; and the `message`), under `sync` for `save`.
+These commands never write the settings file, and the warning does not change their exit code.
 
 The hook checks only local state, so it is instant. To also check upstream for new commits (one
 network call per source at every session start), change it to `librarian status --warn --remote`.

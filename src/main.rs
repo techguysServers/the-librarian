@@ -315,7 +315,8 @@ fn cmd_save(paths: &LibrarianPaths, message: Option<&str>, no_push: bool, json: 
     let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
     let opts = SyncOptions::default();
-    let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
+    let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
+    report.claude_settings = claude_settings::nudge(paths, &config);
     lock.save(&paths.lock_file())?;
     state.save(&paths.state_file())?;
 
@@ -406,7 +407,8 @@ fn cmd_sync(
     };
     let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
-    let report = resolve_and_sync(paths, &config, &mut lock, &mut state, filter.as_ref(), opts)?;
+    let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, filter.as_ref(), opts)?;
+    report.claude_settings = claude_settings::nudge(paths, &config);
     finish(paths, None, &lock, &state, &report, opts, json)
 }
 
