@@ -203,7 +203,9 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     assert!(restored.contains("Grill my plan."), "{restored}");
     assert!(home2.path().join(".cursor/skills/grilling/SKILL.md").is_file());
     let lock2 = fs::read_to_string(home2.path().join(".config/librarian/librarian.lock")).unwrap();
-    assert!(lock2.contains("[sources.librarian]\nrepo = \"path:") && !lock2.contains("repo = \"builtin\""), "{lock2}");
+    // TOML writes a Windows path (backslashes) as a single-quoted literal string.
+    let local_source = lock2.contains("[sources.librarian]\nrepo = \"path:") || lock2.contains("[sources.librarian]\nrepo = 'path:");
+    assert!(local_source && !lock2.contains("repo = \"builtin\""), "{lock2}");
     assert!(home2.path().join(".claude/skills/librarian/SKILL.md").is_file());
 
     // Removing that source hands over to the built-in skill, which stays installed.
