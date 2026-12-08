@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::{Config, Target};
 use crate::paths::LibrarianPaths;
 
 /// The SessionStart hook. Any existing hook whose command contains this counts as present
@@ -259,6 +260,10 @@ pub fn excludes_librarian(pattern: &str) -> bool {
 /// entry covers librarian. False when the file is missing or unreadable.
 pub fn sandbox_blocks_librarian(paths: &LibrarianPaths) -> bool {
     let Ok(Some(settings)) = read_settings(&settings_file(paths)) else { return false };
+    sandbox_blocks(&settings)
+}
+
+fn sandbox_blocks(settings: &Value) -> bool {
     let sandbox = &settings["sandbox"];
     if sandbox["enabled"] != Value::Bool(true) {
         return false;
@@ -274,6 +279,10 @@ pub fn sandbox_blocks_librarian(paths: &LibrarianPaths) -> bool {
 /// personal skill. False when the file is missing or unreadable.
 pub fn file_tools_block_config(paths: &LibrarianPaths) -> bool {
     let Ok(Some(settings)) = read_settings(&settings_file(paths)) else { return false };
+    file_tools_block(paths, &settings)
+}
+
+fn file_tools_block(paths: &LibrarianPaths, settings: &Value) -> bool {
     let permissions = &settings["permissions"];
     if permissions["blockWritesOutsideWorkingDirectories"] != Value::Bool(true) {
         return false;
@@ -293,6 +302,89 @@ pub fn file_tools_block_config(paths: &LibrarianPaths) -> bool {
             config.starts_with(dir)
         })
     })
+}
+
+/// Why `sync`, `update` and `save` point at `claude-settings --apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Gap {
+    /// The Bash sandbox is on and does not exclude librarian (doctor's `claude.sandbox`).
+    Sandbox,
+    /// File tools may not write the config folder (doctor's `claude.file-tools`).
+    FileTools,
+    /// None of the `wanted` entries is there (or there is no settings file): `--apply` never ran.
+    NotSetUp,
+}
+
+/// The warning `sync`, `update` and `save` print as one line, and carry in their JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Nudge {
+    pub reasons: Vec<Gap>,
+    pub message: String,
+}
+
+/// Folders a sync creates under `~/.claude` whether or not Claude Code is installed.
+const LIBRARIAN_CLAUDE_DIRS: &[&str] = &["skills", "commands", "rules"];
+
+/// For `sync`, `update` and `save`: whether to point at `claude-settings --apply`. Only when
+/// Claude Code is a target and in use. Never writes. None when the settings file is unreadable
+/// or invalid (`doctor` and `claude-settings` report that), and when nothing blocks librarian and
+/// at least one entry is there: someone who applied once and then removed an entry on purpose is
+/// not nagged.
+pub fn nudge(paths: &LibrarianPaths, config: &Config) -> Option<Nudge> {
+    if !targets_claude(config) || !claude_code_in_use(paths) {
+        return None;
+    }
+    let mut settings = read_settings(&settings_file(paths)).ok()?.unwrap_or_else(|| Value::Object(Map::new()));
+    let mut reasons = Vec::new();
+    if sandbox_blocks(&settings) {
+        reasons.push(Gap::Sandbox);
+    }
+    if file_tools_block(paths, &settings) {
+        reasons.push(Gap::FileTools);
+    }
+    // `merge` only changes this in-memory copy.
+    let (_, present) = merge(&mut settings, &data_dir_string(paths), &config_dir_string(paths)).ok()?;
+    if present.is_empty() {
+        reasons.push(Gap::NotSetUp);
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    let message = nudge_message(&reasons);
+    Some(Nudge { reasons, message })
+}
+
+/// `claude` is in `[defaults] targets` or in a source's `targets`.
+fn targets_claude(config: &Config) -> bool {
+    config.defaults.targets.contains(&Target::Claude)
+        || config.sources.iter().any(|s| s.targets.as_ref().is_some_and(|t| t.contains(&Target::Claude)))
+}
+
+/// Claude Code has run here: `~/.claude` holds something besides the folders a sync creates
+/// (and dotfiles such as `.DS_Store`).
+fn claude_code_in_use(paths: &LibrarianPaths) -> bool {
+    fs::read_dir(paths.claude_dir()).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        !name.starts_with('.') && !LIBRARIAN_CLAUDE_DIRS.contains(&name.as_str())
+    })
+}
+
+fn nudge_message(reasons: &[Gap]) -> String {
+    let blocks: Vec<&str> = reasons
+        .iter()
+        .filter_map(|r| match r {
+            Gap::Sandbox => Some("its Bash sandbox blocks librarian"),
+            Gap::FileTools => Some("its file tools cannot write the config folder"),
+            Gap::NotSetUp => None,
+        })
+        .collect();
+    let why = if blocks.is_empty() {
+        "agents' librarian commands may fail in its sandbox".to_string()
+    } else {
+        blocks.join(" and ")
+    };
+    format!("Claude Code is not set up for librarian ({why}); run `librarian claude-settings --apply`")
 }
 
 #[cfg(test)]
@@ -481,6 +573,104 @@ mod tests {
             let ok = ok.replace('\\', "/");
             write(&paths, &format!(r#"{{ "permissions": {{ "blockWritesOutsideWorkingDirectories": true, "additionalDirectories": ["{ok}"] }} }}"#));
             assert!(!file_tools_block_config(&paths), "{ok}");
+        }
+    }
+
+    /// Claude Code has run: it made `~/.claude/projects`.
+    fn claude_code_ran(paths: &LibrarianPaths) {
+        fs::create_dir_all(paths.claude_dir().join("projects")).unwrap();
+    }
+
+    fn reasons(paths: &LibrarianPaths) -> Option<Vec<Gap>> {
+        nudge(paths, &Config::default()).map(|n| n.reasons)
+    }
+
+    #[test]
+    fn nudge_only_when_claude_code_is_in_use_and_targeted() {
+        let (_home, paths) = setup();
+        assert_eq!(reasons(&paths), None, "no ~/.claude");
+        for dir in ["skills", "commands", "rules"] {
+            fs::create_dir_all(paths.claude_dir().join(dir)).unwrap();
+        }
+        fs::write(paths.claude_dir().join(".DS_Store"), "").unwrap();
+        assert_eq!(reasons(&paths), None, "only what a sync creates");
+
+        claude_code_ran(&paths);
+        assert_eq!(reasons(&paths), Some(vec![Gap::NotSetUp]));
+
+        let mut config = Config::default();
+        config.defaults.targets = vec![Target::Cursor];
+        assert_eq!(nudge(&paths, &config), None, "claude is not a target");
+        config.sources.push(crate::config::SourceConfig {
+            name: "team".into(),
+            targets: Some(vec![Target::Claude]),
+            ..Default::default()
+        });
+        assert!(nudge(&paths, &config).is_some(), "a source targets claude");
+        assert!(!settings_file(&paths).exists(), "the nudge never writes");
+    }
+
+    #[test]
+    fn nudge_when_settings_were_never_applied() {
+        let (_home, paths) = setup();
+        claude_code_ran(&paths);
+        let n = nudge(&paths, &Config::default()).expect("no settings file");
+        assert_eq!(n.reasons, vec![Gap::NotSetUp]);
+        assert_eq!(
+            n.message,
+            "Claude Code is not set up for librarian (agents' librarian commands may fail in its sandbox); run `librarian claude-settings --apply`"
+        );
+        write(&paths, r#"{ "model": "opus", "permissions": { "allow": ["Bash(git *)"] } }"#);
+        assert_eq!(reasons(&paths), Some(vec![Gap::NotSetUp]), "none of librarian's entries");
+        write(&paths, "");
+        assert_eq!(reasons(&paths), Some(vec![Gap::NotSetUp]), "empty file");
+    }
+
+    #[test]
+    fn nudge_when_the_sandbox_or_file_tools_block_librarian() {
+        let (_home, paths) = setup();
+        claude_code_ran(&paths);
+        let one_entry = r#""allow": ["Bash(librarian status *)"]"#;
+        write(&paths, &format!(r#"{{ "sandbox": {{ "enabled": true }}, "permissions": {{ {one_entry} }} }}"#));
+        let n = nudge(&paths, &Config::default()).unwrap();
+        assert_eq!(n.reasons, vec![Gap::Sandbox]);
+        assert!(n.message.contains("(its Bash sandbox blocks librarian)"), "{}", n.message);
+
+        write(&paths, &format!(r#"{{ "permissions": {{ "blockWritesOutsideWorkingDirectories": true, {one_entry} }} }}"#));
+        assert_eq!(reasons(&paths), Some(vec![Gap::FileTools]));
+
+        write(&paths, r#"{ "sandbox": { "enabled": true }, "permissions": { "blockWritesOutsideWorkingDirectories": true } }"#);
+        let n = nudge(&paths, &Config::default()).unwrap();
+        assert_eq!(n.reasons, vec![Gap::Sandbox, Gap::FileTools, Gap::NotSetUp]);
+        assert!(
+            n.message.contains("(its Bash sandbox blocks librarian and its file tools cannot write the config folder)"),
+            "{}",
+            n.message
+        );
+    }
+
+    #[test]
+    fn no_nudge_once_applied_even_after_removing_entries() {
+        let (_home, paths) = setup();
+        claude_code_ran(&paths);
+        run(&paths, true).unwrap();
+        assert_eq!(reasons(&paths), None);
+        // Applied once, then trimmed by hand down to one entry: not nagged.
+        write(&paths, r#"{ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "librarian status --warn" }] }] } }"#);
+        assert_eq!(reasons(&paths), None);
+        // The sandbox, off by default, needs no exclusion.
+        write(&paths, r#"{ "sandbox": { "enabled": false }, "permissions": { "allow": ["Bash(librarian sync *)"] } }"#);
+        assert_eq!(reasons(&paths), None);
+    }
+
+    #[test]
+    fn no_nudge_when_settings_are_unreadable_or_invalid() {
+        let (_home, paths) = setup();
+        claude_code_ran(&paths);
+        for broken in ["{ nope", "[1, 2]", r#"{ "sandbox": { "enabled": true }, "permissions": { "allow": "Bash(*)" } }"#] {
+            write(&paths, broken);
+            assert_eq!(reasons(&paths), None, "{broken}");
+            assert_eq!(fs::read_to_string(settings_file(&paths)).unwrap(), broken);
         }
     }
 }

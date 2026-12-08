@@ -60,6 +60,10 @@ pub struct SyncReport {
     /// What `update` pulled in, per source (empty for plain `sync`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<SourceChanges>,
+    /// Set by `sync`, `update` and `save` when Claude Code's settings block librarian or were
+    /// never set up for it (`claude_settings::nudge`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_settings: Option<crate::claude_settings::Nudge>,
 }
 
 impl SyncReport {
@@ -69,6 +73,7 @@ impl SyncReport {
             actions: Vec::new(),
             warnings: Vec::new(),
             changes: Vec::new(),
+            claude_settings: None,
         }
     }
 

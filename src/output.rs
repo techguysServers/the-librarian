@@ -253,6 +253,9 @@ pub fn print_sync_report(report: &SyncReport) {
         "{}Done: {} changed, {} up-to-date, {} skipped.",
         prefix, changed, up_to_date, warnings
     );
+    if let Some(nudge) = &report.claude_settings {
+        eprintln!("{} {}", "warn:".yellow().bold(), nudge.message);
+    }
 }
 
 pub fn display_name(kind: ArtifactKind, name: &str) -> String {

@@ -55,6 +55,10 @@ pub enum Commands {
     },
 
     /// Materialize librarian.lock into all configured CLI folders
+    ///
+    /// When Claude Code is in use and its settings block librarian or were never set up for it,
+    /// also prints one `warn:` line pointing at `librarian claude-settings --apply`
+    /// (`claude_settings` in --json). Never changes those settings
     Sync {
         /// Preview changes without writing files
         #[arg(short = 'n', long)]
@@ -69,6 +73,10 @@ pub enum Commands {
 
     /// Sync, then commit your config folder (librarian.toml, librarian.lock, personal/) and push
     /// it when it has a remote. How an agent "saves" a skill it made
+    ///
+    /// When Claude Code is in use and its settings block librarian or were never set up for it,
+    /// also prints one `warn:` line pointing at `librarian claude-settings --apply`
+    /// (`claude_settings` in --json). Never changes those settings
     Save {
         /// Commit message (default: lists what changed)
         #[arg(long, short = 'm')]
@@ -82,6 +90,10 @@ pub enum Commands {
     },
 
     /// Pull latest upstream commits, update librarian.lock, and sync
+    ///
+    /// When Claude Code is in use and its settings block librarian or were never set up for it,
+    /// also prints one `warn:` line pointing at `librarian claude-settings --apply`
+    /// (`claude_settings` in --json). Never changes those settings
     Update {
         /// Specific source name(s) to update (defaults to all sources)
         sources: Vec<String>,
