@@ -19,6 +19,26 @@ struct MarketplaceManifest {
 struct MarketplacePlugin {
     name: String,
     source: PluginSource,
+    /// Skill folders this plugin lists explicitly, relative to its `source`. Several plugins can
+    /// share one `source` (`"./"`) and pick different skills from it.
+    #[serde(default)]
+    skills: Option<PathList>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PathList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl PathList {
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            PathList::One(p) => vec![p.as_str()],
+            PathList::Many(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,10 +86,17 @@ pub fn discover_source(repo_dir: &Path, source: &SourceConfig) -> Result<Discove
                         continue;
                     }
                     let before = artifacts.len();
+                    let listed: Option<Vec<PathBuf>> = plugin.skills.as_ref().map(|list| {
+                        list.paths()
+                            .into_iter()
+                            .map(|p| plugin_dir.join(p.trim_start_matches("./")))
+                            .collect()
+                    });
                     collect_dir_artifacts(
                         repo_dir,
                         &plugin_dir,
                         Some(&plugin.name),
+                        listed.as_deref(),
                         source,
                         &mut artifacts,
                     )?;
@@ -110,7 +137,7 @@ pub fn discover_source(repo_dir: &Path, source: &SourceConfig) -> Result<Discove
                 source.name
             ));
         }
-        collect_dir_artifacts(repo_dir, repo_dir, None, source, &mut artifacts)?;
+        collect_dir_artifacts(repo_dir, repo_dir, None, None, source, &mut artifacts)?;
         if artifacts.is_empty() {
             warnings.push(format!(
                 "Source '{}' has no skills/*/SKILL.md, commands/*.md or rules/*.md{}.",
@@ -131,15 +158,32 @@ fn collect_dir_artifacts(
     repo_root: &Path,
     base_dir: &Path,
     plugin_name: Option<&str>,
+    listed_skills: Option<&[PathBuf]>,
     source: &SourceConfig,
     out: &mut Vec<LockedArtifact>,
 ) -> Result<()> {
     let wanted_skills: BTreeSet<&str> = source.skills.iter().map(|s| s.as_str()).collect();
 
-    // 1. Skills under <base_dir>/skills/*/SKILL.md (or root SKILL.md)
+    // 1. Skills: the folders the plugin lists (each a skill, or a folder of skills), else
+    //    <base_dir>/skills/*/SKILL.md (or a root SKILL.md)
     let skills_root = base_dir.join("skills");
-    if skills_root.is_dir() {
-        for skill_dir in sorted_subdirs(&skills_root)? {
+    let skill_dirs: Option<Vec<PathBuf>> = match listed_skills {
+        Some(listed) => {
+            let mut dirs = Vec::new();
+            for dir in listed {
+                if dir.join("SKILL.md").is_file() {
+                    dirs.push(dir.clone());
+                } else if dir.is_dir() {
+                    dirs.extend(sorted_subdirs(dir)?);
+                }
+            }
+            Some(dirs)
+        }
+        None if skills_root.is_dir() => Some(sorted_subdirs(&skills_root)?),
+        None => None,
+    };
+    if let Some(skill_dirs) = skill_dirs {
+        for skill_dir in skill_dirs {
             let skill_md = skill_dir.join("SKILL.md");
             if !skill_md.is_file() {
                 continue;
@@ -289,5 +333,67 @@ fn relative_posix(root: &Path, path: &Path) -> Result<String> {
         Ok(".".to_string())
     } else {
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(root: &Path, name: &str) {
+        let dir = root.join("skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\nbody\n")).unwrap();
+    }
+
+    #[test]
+    fn plugins_sharing_a_source_install_only_the_skills_they_list() {
+        let repo = tempfile::tempdir().unwrap();
+        for name in ["docx", "pdf", "art", "unlisted"] {
+            skill(repo.path(), name);
+        }
+        fs::create_dir_all(repo.path().join(".claude-plugin")).unwrap();
+        fs::write(
+            repo.path().join(".claude-plugin/marketplace.json"),
+            r#"{"plugins": [
+                {"name": "documents", "source": "./", "skills": ["./skills/docx", "./skills/pdf"]},
+                {"name": "examples", "source": "./", "skills": "./skills/art"}
+            ]}"#,
+        )
+        .unwrap();
+        let names = |plugins: &[&str]| -> Vec<(String, Option<String>)> {
+            let source = SourceConfig {
+                name: "s".into(),
+                plugins: plugins.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            };
+            discover_source(repo.path(), &source)
+                .unwrap()
+                .artifacts
+                .into_iter()
+                .map(|a| (a.name, a.plugin))
+                .collect()
+        };
+        assert_eq!(names(&["examples"]), vec![("art".into(), Some("examples".into()))]);
+        assert_eq!(
+            names(&["documents"]),
+            vec![("docx".into(), Some("documents".into())), ("pdf".into(), Some("documents".into()))]
+        );
+    }
+
+    #[test]
+    fn a_listed_folder_of_skills_installs_each_skill_in_it() {
+        let repo = tempfile::tempdir().unwrap();
+        skill(repo.path(), "one");
+        skill(repo.path(), "two");
+        fs::create_dir_all(repo.path().join(".claude-plugin")).unwrap();
+        fs::write(
+            repo.path().join(".claude-plugin/marketplace.json"),
+            r#"{"plugins": [{"name": "p", "source": "./", "skills": ["./skills"]}]}"#,
+        )
+        .unwrap();
+        let found = discover_source(repo.path(), &SourceConfig { name: "s".into(), ..Default::default() }).unwrap();
+        let names: Vec<_> = found.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["one", "two"]);
     }
 }
