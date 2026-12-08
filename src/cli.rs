@@ -36,6 +36,10 @@ pub enum Commands {
         /// Query git remotes to check for newer upstream commits
         #[arg(long)]
         remote: bool,
+        /// Check git remotes only when the cached result is older than DURATION (e.g. `30m`,
+        /// `4h`, `1d`); reuses the cached upstream commit when fresh
+        #[arg(long, value_name = "DURATION", conflicts_with = "remote")]
+        remote_ttl: Option<String>,
         /// Include unmanaged on-disk skills, commands and rules as rows
         #[arg(long)]
         all: bool,
@@ -226,8 +230,8 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Check skills against the Agent Skills spec and each CLI's limits, find broken references,
-    /// duplicates, drift and context cost
+    /// Check librarian.toml for unknown keys and skills against the Agent Skills spec and each
+    /// CLI's limits, find broken references, duplicates, drift and context cost
     Doctor {
         /// Also query git remotes for upstream updates
         #[arg(long)]
@@ -281,6 +285,53 @@ pub enum Commands {
         /// Write the missing entries (without it, nothing is written)
         #[arg(long)]
         apply: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create, list or remove writable git worktrees for editing a configured git source
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeAction {
+    /// Create a writable git worktree on a new (or existing) branch from a git source
+    Add {
+        /// Source name, or a skill/command/rule name (`<name>`, `/command`, `<source>:<name>`, `<plugin>:<name>`)
+        target: String,
+        /// Branch name to create or check out (e.g. `papercut/fix-review`)
+        branch: String,
+        /// Base git ref to branch from (defaults to the source's tracked upstream branch)
+        #[arg(long)]
+        base: Option<String>,
+        /// Custom directory for the worktree (defaults to ~/.local/share/librarian/worktrees/<source>/<branch>)
+        #[arg(long, value_name = "DIR")]
+        path: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List active worktrees created from configured git sources
+    List {
+        /// Specific source name (defaults to all git sources)
+        source: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove a worktree created from a git source
+    Remove {
+        /// Worktree path, branch name, or `<source>:<branch>`
+        target: String,
+        /// Force removal even with uncommitted changes
+        #[arg(long)]
+        force: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

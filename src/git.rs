@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
@@ -78,9 +78,10 @@ pub fn checkout_commit(repo_dir: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String> {
-    fetch_origin(repo_dir)?;
-    let target_ref = match git_ref {
+/// Resolve `git_ref` (or the remote's default branch when `None`) against `origin` in `repo_dir`,
+/// without changing `HEAD`.
+pub fn resolve_latest_ref(repo_dir: &Path, git_ref: Option<&str>) -> String {
+    match git_ref {
         Some(r) => {
             // Try origin/<ref> first (branch), fall back to literal ref (tag or commit)
             let remote_branch = format!("origin/{r}");
@@ -104,8 +105,12 @@ pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String>
                 "HEAD".to_string()
             }
         }
-    };
+    }
+}
 
+pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String> {
+    fetch_origin(repo_dir)?;
+    let target_ref = resolve_latest_ref(repo_dir, git_ref);
     run_git(&["checkout", "--quiet", "--detach", &target_ref], Some(repo_dir))?;
     head_commit(repo_dir)
 }
@@ -209,9 +214,147 @@ pub fn diff_path(repo_dir: &Path, from: &str, to: &str, path: &str) -> Result<St
     run_git(&["diff", from, to, "--", path], Some(repo_dir))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub prunable: bool,
+}
+
+/// Validate that `branch` is a legal git branch name and does not look like a flag.
+pub fn validate_branch_name(branch: &str) -> Result<()> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed != branch || trimmed.starts_with('-') {
+        bail!("Invalid branch name '{branch}'");
+    }
+    run_git(&["check-ref-format", "--branch", trimmed], None)
+        .map_err(|_| anyhow::anyhow!("Invalid branch name '{branch}'"))?;
+    Ok(())
+}
+
+pub fn local_branch_exists(repo_dir: &Path, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    run_git(&["show-ref", "--verify", "--quiet", &full], Some(repo_dir)).is_ok()
+}
+
+/// Create a git worktree at `dest` on `branch` (checking it out if it already exists locally,
+/// otherwise creating it from `base_ref`). Returns the new worktree's HEAD commit SHA.
+pub fn worktree_add(
+    repo_dir: &Path,
+    dest: &Path,
+    branch: &str,
+    base_ref: &str,
+) -> Result<String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let dest_str = dest
+        .to_str()
+        .with_context(|| format!("Non-UTF8 path: {}", dest.display()))?;
+    if local_branch_exists(repo_dir, branch) {
+        run_git(&["worktree", "add", dest_str, branch], Some(repo_dir))?;
+    } else {
+        run_git(
+            &["worktree", "add", "-b", branch, dest_str, base_ref],
+            Some(repo_dir),
+        )?;
+    }
+    head_commit(dest)
+}
+
+pub fn worktree_list(repo_dir: &Path) -> Result<Vec<WorktreeEntry>> {
+    let out = run_git(&["worktree", "list", "--porcelain"], Some(repo_dir))?;
+    Ok(parse_worktree_porcelain(&out))
+}
+
+pub fn worktree_remove(repo_dir: &Path, dest: &Path, force: bool, prunable: bool) -> Result<()> {
+    if prunable || !dest.exists() {
+        run_git(&["worktree", "prune"], Some(repo_dir))?;
+        return Ok(());
+    }
+    let dest_str = dest
+        .to_str()
+        .with_context(|| format!("Non-UTF8 path: {}", dest.display()))?;
+    if force {
+        run_git(&["worktree", "remove", "--force", dest_str], Some(repo_dir))?;
+    } else {
+        run_git(&["worktree", "remove", dest_str], Some(repo_dir))?;
+    }
+    Ok(())
+}
+
+fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeEntry> = None;
+
+    for line in raw.lines() {
+        if line.is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            current = Some(WorktreeEntry {
+                path: PathBuf::from(path),
+                head: None,
+                branch: None,
+                prunable: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = Some(head.to_string());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                entry.branch = Some(
+                    branch
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(branch)
+                        .to_string(),
+                );
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true;
+            }
+        }
+    }
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_worktree_porcelain() {
+        let raw = "\
+worktree /tmp/cache/techguys
+HEAD 1111111111111111111111111111111111111111
+detached
+
+worktree /tmp/worktrees/techguys/papercut-fix
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/papercut/fix
+
+worktree /tmp/worktrees/techguys/gone
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/old
+prunable gitdir file points to non-existent location
+";
+        let list = parse_worktree_porcelain(raw);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].branch, None);
+        assert!(!list[0].prunable);
+        assert_eq!(list[1].path, PathBuf::from("/tmp/worktrees/techguys/papercut-fix"));
+        assert_eq!(list[1].branch.as_deref(), Some("papercut/fix"));
+        assert_eq!(list[2].branch.as_deref(), Some("old"));
+        assert!(list[2].prunable);
+    }
 
     #[test]
     fn prefers_peeled_commit_for_annotated_tags() {

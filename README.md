@@ -176,10 +176,11 @@ spurious diffs.
 
 | Command | What it tells you |
 |---|---|
-| `librarian status [--all] [--remote]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile |
+| `librarian status [--all] [--remote \| --remote-ttl 4h]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile. `--remote-ttl` reuses a cached upstream check from `state.json` until it expires |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
-| `librarian status --warn` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
-| `librarian doctor [--strict]` | Spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
+| `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
+| `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |
+| `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
@@ -231,9 +232,10 @@ entry, you are not reminded. With `--json` the warning is a `claude_settings` fi
 (`reasons`: `sandbox`, `file-tools`, `not-set-up`; and the `message`), under `sync` for `save`.
 These commands never write the settings file, and the warning does not change their exit code.
 
-The hook checks only local state, so it is instant. To also check upstream for new commits (one
-network call per source at every session start), change it to `librarian status --warn --remote`.
-Cursor has no equivalent hook, so run `librarian doctor` there.
+The hook checks only local state, so it is instant. To also check upstream for new commits without
+hitting the network on every session start, change it to `librarian status --warn --remote-ttl 4h`
+(caches the upstream commit in `state.json` for 4 hours; `--remote` checks every time). Cursor has
+no equivalent hook, so run `librarian doctor` there.
 
 ### Limits `doctor` checks, and where they come from
 
@@ -305,11 +307,12 @@ outside them is never touched. Installed copies have no plugin namespace, so plu
 
 | Path | What it holds |
 |---|---|
-| `~/.config/librarian/librarian.toml` | sources and target CLIs (committed) |
+| `~/.config/librarian/librarian.toml` | sources and target CLIs (committed). Commands that change it keep your comments and formatting. A key it does not know (a typo such as `plugin` for `plugins`) is ignored with a warning that names the likely key |
 | `~/.config/librarian/librarian.lock` | pinned commits, versions and content hashes (committed) |
 | `~/.config/librarian/personal/` | your own skills, commands and rules (committed) |
 | `~/.local/share/librarian/sources/` | cached git clones (not committed) |
-| `~/.local/share/librarian/state.json` | what this machine installed, with hashes (not committed) |
+| `~/.local/share/librarian/worktrees/` | writable git worktrees created by `librarian worktree add` (not committed) |
+| `~/.local/share/librarian/state.json` | what this machine installed, with hashes and `--remote-ttl` cache (not committed) |
 
 The same paths are used on Windows, under `%USERPROFILE%`. Environment variables:
 - `LIBRARIAN_CONFIG_DIR` and `LIBRARIAN_DATA_DIR` move the two folders.

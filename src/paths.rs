@@ -107,6 +107,14 @@ impl LibrarianPaths {
         self.sources_dir().join(source_name)
     }
 
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
+    }
+
+    pub fn worktree_dir(&self, source_name: &str, slug: &str) -> PathBuf {
+        self.worktrees_dir().join(source_name).join(slug)
+    }
+
     /// Directory the Librarian reads a source from: the git cache for `repo` sources, or the
     /// configured directory for local `path` sources.
     pub fn source_dir(&self, source: &SourceConfig) -> PathBuf {

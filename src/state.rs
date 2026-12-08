@@ -14,6 +14,18 @@ pub struct MachineState {
     /// Keyed by "<target>:<kind>:<name>"
     #[serde(default)]
     pub installed: BTreeMap<String, InstalledRecord>,
+    /// Cached upstream HEAD per git source, used by `status --remote-ttl`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_cache: BTreeMap<String, RemoteCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteCacheEntry {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    pub commit: String,
+    pub checked_at: DateTime<Utc>,
 }
 
 fn default_version() -> u32 {
@@ -46,6 +58,7 @@ impl MachineState {
             return Ok(Self {
                 version: 1,
                 installed: BTreeMap::new(),
+                remote_cache: BTreeMap::new(),
             });
         }
         let raw = fs::read_to_string(path)
@@ -76,5 +89,47 @@ impl MachineState {
 
     pub fn remove(&mut self, target: Target, kind: ArtifactKind, name: &str) {
         self.installed.remove(&Self::key(target, kind, name));
+    }
+
+    pub fn set_remote_commit(
+        &mut self,
+        source: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+        commit: &str,
+        checked_at: DateTime<Utc>,
+    ) {
+        self.remote_cache.insert(
+            source.to_string(),
+            RemoteCacheEntry {
+                repo: repo.to_string(),
+                git_ref: git_ref.map(str::to_string),
+                commit: commit.to_string(),
+                checked_at,
+            },
+        );
+    }
+
+    pub fn fresh_remote_commit(
+        &self,
+        source: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+        ttl: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Option<&str> {
+        if ttl <= chrono::Duration::zero() {
+            return None;
+        }
+        let entry = self.remote_cache.get(source)?;
+        if entry.repo != repo || entry.git_ref.as_deref() != git_ref {
+            return None;
+        }
+        let age = now.signed_duration_since(entry.checked_at);
+        if age >= chrono::Duration::zero() && age < ttl {
+            Some(entry.commit.as_str())
+        } else {
+            None
+        }
     }
 }

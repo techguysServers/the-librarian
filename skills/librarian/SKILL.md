@@ -42,11 +42,12 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 
 | The user asks | Run |
 |---|---|
-| What do I have, is anything out of date or edited? | `librarian status` (`--all` adds unmanaged items, `--remote` checks upstream) |
+| What do I have, is anything out of date or edited? | `librarian status` (`--all` adds unmanaged items, `--remote` or `--remote-ttl 4h` checks upstream) |
 | Is my setup healthy? Why does a skill not load? | `librarian doctor` |
 | What is this skill, where is its file, who uses it? | `librarian explain <name>` (also `/command`, `plugin:name`); read the `Source` file it prints |
 | How much context do skills cost, which are unused? | `librarian stats --days 30` |
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
+| Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
