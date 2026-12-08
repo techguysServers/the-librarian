@@ -1,0 +1,19 @@
+# Changelog
+
+## [1.3.0](https://github.com/techguysServers/the-librarian/compare/v1.2.0...v1.3.0) (2026-12-08)
+
+
+### Features
+
+* add `librarian claude-settings` for Claude Code's sandbox and permissions ([e03c685](https://github.com/techguysServers/the-librarian/commit/e03c68554d501a7836274162667352eb84a349d6))
+* ship the librarian skill inside the binary ([dec532b](https://github.com/techguysServers/the-librarian/commit/dec532b6928b6bd9729ec330ead622b1e63a9181))
+* **sync:** warn when Claude Code was never set up for librarian ([#5](https://github.com/techguysServers/the-librarian/issues/5)) ([8c9105c](https://github.com/techguysServers/the-librarian/commit/8c9105ca117115f43a234bd413deed3ddc70fdcf))
+* worktree command, status --remote-ttl cache, unknown-key warnings ([f1dac43](https://github.com/techguysServers/the-librarian/commit/f1dac4358536f93b53aa4810dbead5155afe6dc8))
+
+
+### Bug Fixes
+
+* **claude-settings:** let Claude's file tools write the config folder ([#3](https://github.com/techguysServers/the-librarian/issues/3)) ([cd7ea84](https://github.com/techguysServers/the-librarian/commit/cd7ea846584c6cc7b110dfb66048647f1031372d))
+* **discovery:** install only the skills a marketplace plugin lists ([3af4b34](https://github.com/techguysServers/the-librarian/commit/3af4b3436c4cd93c8f740be9045ed18e88cc3db8))
+* hide credentials in git errors, point to LIBRARIAN_HOME without a home folder ([1cadf37](https://github.com/techguysServers/the-librarian/commit/1cadf373fabcdbf31de9ce4ca21dcfcd09188cc2))
+* **sync:** name the path in permission errors and hint at claude-settings ([#4](https://github.com/techguysServers/the-librarian/issues/4)) ([c71704e](https://github.com/techguysServers/the-librarian/commit/c71704e88ff7de73bf62a5154ae380589cd4eef6)), closes [#2](https://github.com/techguysServers/the-librarian/issues/2)
