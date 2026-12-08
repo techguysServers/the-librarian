@@ -5,7 +5,7 @@ rules. It installs them into Claude Code and Cursor (also Codex and Gemini CLI) 
 git-backed manifest, and works the same on macOS, Linux and Windows.
 
 Skills can come from anywhere:
-- a team marketplace repo (such as `techguysServers/skills`)
+- a marketplace repo (such as `anthropics/skills`, or your team's own)
 - any other git repo, or just one skill out of it
 - a local folder
 - your own skills, kept in a private git repo that follows you to every machine
@@ -15,52 +15,36 @@ measures their context cost, and tells you which ones you actually use.
 
 ## Install
 
-You build it from this repo. You need **git** and **Rust 1.85 or newer**.
+You need **git**. `librarian` is one self-contained binary; the `librarian` skill that teaches
+agents its commands is inside it.
 
 **macOS / Linux**
 
 ```bash
-# Rust (skip if `cargo --version` works): https://rustup.rs
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-git clone https://github.com/techguysServers/the-librarian.git
-cd the-librarian
-cargo install --path .
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.sh | sh
 librarian --version
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-# Git and Rust (skip what you have). rustup also offers to install the Visual Studio C++ Build
-# Tools, which Rust needs on Windows: accept.
-winget install --id Git.Git -e
-winget install --id Rustlang.Rustup -e
-# Open a new terminal so `git` and `cargo` are on PATH, then:
-
-git clone https://github.com/techguysServers/the-librarian.git
-cd the-librarian
-cargo install --path .
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.ps1 | iex"
 librarian --version
 ```
 
-`cargo install` puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows).
-rustup adds that folder to your PATH; open a new terminal if `librarian` is not found.
+The installer puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) and adds
+that folder to your PATH; open a new terminal if `librarian` is not found. To update, run the same
+command again, then `librarian sync` (it also updates the `librarian` skill). Each release lists
+its binaries on the [releases page](https://github.com/techguysServers/the-librarian/releases),
+with checksums and a build attestation (see [SECURITY.md](SECURITY.md)).
 
-**Keep the clone.** `librarian init` installs the clone's `skills/librarian` skill, which teaches
-your agents these commands. To update:
-
-```bash
-git pull
-cargo install --path .
-librarian sync
-```
+From source instead (Rust 1.85 or newer): `cargo install --git https://github.com/techguysServers/the-librarian`.
 
 ## Quick start
 
 ```bash
 librarian init                                   # config folder, its git repo, the librarian skill
-librarian add techguysServers/skills --name techguys --plugin engineering
+librarian add anthropics/skills --name anthropic --plugin example-skills
 librarian new skill deploy-notes -d "Write deploy notes from the git log. Use when asked for release notes." --sync
 librarian save                                   # commit your config (and push it, once it has a remote)
 ```
@@ -70,8 +54,9 @@ session start when a skill is out of date, and lets agents run librarian under C
 sandbox. Until you do, `sync`, `update` and `save` remind you with one `warn:` line. See
 [Claude Code settings](#claude-code-settings).
 
-If Claude Code already loads the TechGuys marketplace as a native plugin, keep Claude out of that
-source so it isn't installed twice: `--targets cursor`.
+`librarian` installs into every CLI, Claude Code included. If Claude Code also loads the same
+skills as a native plugin, `status` shows `dup!`: uninstall the plugin in Claude Code, or keep
+Claude out of that source (`--targets cursor,codex,gemini`).
 
 ## Working with an agent
 
@@ -135,7 +120,7 @@ Your content lives in the `personal` source next to the manifest:
 ## Sources
 
 ```bash
-librarian add techguysServers/skills --name techguys --plugin engineering,project-management
+librarian add anthropics/skills --name anthropic --plugin example-skills,document-skills
 librarian add someone/their-skills --skill one-skill,another     # only some skills from a repo
 librarian add https://gitlab.com/org/skills.git --targets cursor  # any git URL, only for Cursor
 librarian add ~/code/my-skills --local                            # a folder, read as-is (not pinned)
@@ -164,13 +149,46 @@ On another computer, after installing `librarian`:
 librarian init --remote git@github.com:<you>/librarian-config.git
 ```
 
-This clones your config and installs everything in it. It also points the `librarian` skill at
-that machine's clone of this repo, so a different user name or OS doesn't matter. Line endings
+This clones your config and installs everything in it, so a different user name or OS doesn't
+matter. Line endings
 are normalized (`.gitattributes`, and hashing ignores CRLF vs LF), so a Windows checkout never
 shows as changed.
 
 A sync that changes nothing leaves `librarian.lock` byte-identical, so machines don't produce
-spurious diffs.
+spurious diffs. The `librarian` skill comes from the binary and is never written to
+`librarian.toml` or `librarian.lock`, so machines on different versions don't conflict.
+
+## Install anywhere: cloud sessions, CI, agent sandboxes
+
+The same three steps work on any machine that has `git` and `curl`, with no prompts:
+
+```bash
+# 1. librarian
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.sh | sh
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# 2. Only if your config repo or a source is private: let git read GitHub with $GH_TOKEN.
+#    The token is read when git needs it; it is never written to a file or a remote URL.
+git config --global credential.https://github.com.helper '!f() { test "$1" = get && printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; }; f'
+
+# 3. Your config, and everything in it
+librarian init --remote https://github.com/<you>/librarian-config.git && librarian sync
+```
+
+- Use the `https://` URL of your config repo: sandboxes have no SSH key.
+- `GH_TOKEN` should be a fine-grained token with read-only **Contents** access to your config repo
+  and to the private repos it lists. Store it as a secret of the environment, never in a file.
+- `librarian` hides `user:token@` in any git error it prints.
+- No home folder, or a read-only one? Point `LIBRARIAN_HOME` at a writable folder.
+
+**Claude Code cloud sessions** (claude.ai/code): in the cloud environment's settings, paste the three
+steps into the setup script and add `GH_TOKEN` to its environment variables. The default network
+level allows `github.com`; if the download fails, also allow `objects.githubusercontent.com` and
+`release-assets.githubusercontent.com`, where GitHub serves release files. The environment caches
+the setup result, so new sessions start with the skills from when it was built; change the setup
+script to rebuild it.
+
+**CI** (GitHub Actions and others): run the same steps with `GH_TOKEN` from a secret.
 
 ## Health and understanding
 
@@ -311,6 +329,7 @@ outside them is never touched. Installed copies have no plugin namespace, so plu
 | `~/.config/librarian/librarian.lock` | pinned commits, versions and content hashes (committed) |
 | `~/.config/librarian/personal/` | your own skills, commands and rules (committed) |
 | `~/.local/share/librarian/sources/` | cached git clones (not committed) |
+| `~/.local/share/librarian/builtin/` | this binary's `librarian` skill, installed like a source (not committed) |
 | `~/.local/share/librarian/worktrees/` | writable git worktrees created by `librarian worktree add` (not committed) |
 | `~/.local/share/librarian/state.json` | what this machine installed, with hashes and `--remote-ttl` cache (not committed) |
 
@@ -324,4 +343,10 @@ The same paths are used on Windows, under `%USERPROFILE%`. Environment variables
 ## Developing
 
 See [AGENTS.md](AGENTS.md). In short: `cargo test` and `cargo clippy --all-targets -- -D
-warnings`. CI runs both on macOS, Linux and Windows.
+warnings`. CI runs both on macOS, Linux and Windows. The `librarian` skill
+(`skills/librarian/SKILL.md`) is compiled into the binary: after editing it, `cargo install
+--path .` and `librarian sync` to try it.
+
+Releases are automatic: merging to `main` keeps a "release" pull request up to date from the
+conventional commit messages (`feat:`, `fix:`); merging that pull request tags the version, and
+the release workflow publishes binaries and installers for every OS.

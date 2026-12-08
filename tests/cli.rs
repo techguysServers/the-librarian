@@ -180,10 +180,13 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let (code, out, err) = librarian(h, &["save", "-m", "tweak grilling-mine"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("Pushed"), "{out}");
-    // Written on another machine: the clone of the-librarian lived somewhere else.
-    let mut config = the_librarian::config::Config::load(&cfg.join("librarian.toml")).unwrap();
-    config.sources.iter_mut().find(|s| s.name == "librarian").unwrap().path = Some("/elsewhere/the-librarian".into());
-    config.save(&cfg.join("librarian.toml")).unwrap();
+    // Written by an older version on another machine: the `librarian` skill came from a clone
+    // of the-librarian that lived somewhere else.
+    let toml_path = cfg.join("librarian.toml");
+    let mut raw = fs::read_to_string(&toml_path).unwrap();
+    assert!(!raw.contains("name = \"librarian\""), "the built-in source is never written:\n{raw}");
+    raw.push_str("\n[[sources]]\nname = \"librarian\"\npath = \"/elsewhere/the-librarian\"\nskills = [\"librarian\"]\n");
+    fs::write(&toml_path, raw).unwrap();
     commit_all(&cfg, "from another machine");
     git(&cfg, &["push", "-q", "origin", "HEAD"]);
 
@@ -191,7 +194,12 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
     let home2 = tempdir().unwrap();
     let (code, out, err) = librarian(home2.path(), &["init", "--remote", &remote_arg]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("Pointed the `librarian` skill source at this machine's clone"), "{out}");
+    assert!(err.contains("Removed the `librarian` source from librarian.toml"), "{err}");
+    let toml2 = fs::read_to_string(home2.path().join(".config/librarian/librarian.toml")).unwrap();
+    assert!(!toml2.contains("/elsewhere/the-librarian"), "{toml2}");
+    assert!(home2.path().join(".claude/skills/librarian/SKILL.md").is_file(), "the built-in skill is installed");
+    let lock2 = fs::read_to_string(home2.path().join(".config/librarian/librarian.lock")).unwrap();
+    assert!(!lock2.contains("[sources.librarian]"), "{lock2}");
     let restored = fs::read_to_string(home2.path().join(".claude/skills/grilling-mine/SKILL.md")).unwrap();
     assert!(restored.contains("Grill my plan."), "{restored}");
     assert!(home2.path().join(".cursor/skills/grilling/SKILL.md").is_file());

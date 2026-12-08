@@ -15,7 +15,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Set up ~/.config/librarian: a starter librarian.toml, a git repo for it, and this clone's
+    /// Set up ~/.config/librarian: a starter librarian.toml, a git repo for it, and the built-in
     /// `librarian` skill so your agents know the commands. With --remote on a new machine, clone
     /// your existing config repo instead and install everything in it.
     Init {
@@ -126,7 +126,7 @@ pub enum Commands {
 
     /// Add a git skill/plugin repository (or a local directory) to librarian.toml, lock it, and sync
     Add {
-        /// Git URL, GitHub owner/repo shorthand (e.g. techguysServers/skills), or a local path
+        /// Git URL, GitHub owner/repo shorthand (e.g. anthropics/skills), or a local path
         repo: String,
         /// Custom source name (defaults to repository name)
         #[arg(long)]

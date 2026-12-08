@@ -65,7 +65,10 @@ impl Lockfile {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).context("Failed to serialize librarian.lock")?;
+        // The built-in `librarian` skill belongs to the binary, not to the shared lockfile.
+        let mut lock = self.clone();
+        lock.sources.remove(crate::config::BUILTIN_SOURCE);
+        let body = toml::to_string_pretty(&lock).context("Failed to serialize librarian.lock")?;
         let header = "# Managed by The Librarian. Commit this file alongside librarian.toml.\n\n";
         fs::write(path, format!("{header}{body}"))
             .with_context(|| format!("Failed to write {}", path.display()))?;

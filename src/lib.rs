@@ -1,3 +1,4 @@
+pub mod builtin;
 pub mod changes;
 pub mod claude_plugins;
 pub mod claude_settings;

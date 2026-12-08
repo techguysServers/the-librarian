@@ -12,6 +12,7 @@ Manage global AI agent skills (`SKILL.md`), workflow slash commands and always-o
 - `~/.config/librarian/librarian.toml` - Declarative manifest of git sources, plugin/skill filters, and target CLIs. Designed to live in a private git repository shared across computers. Commands that change it (`add`, `remove`, `new`, `adopt`, `init --remote`) edit it in place: only changed values are rewritten; comments, formatting and keys the Librarian does not read are kept, and a file that already says the same is not written. Keys the Librarian does not read are ignored, with a `warn:` line on stderr (once per run) that suggests the likely key (`plugin` -> `plugins`, `url` -> `repo`); `doctor` reports them as `config.unknown-key` (`config.removed-key` for `web`) warnings instead.
 - `~/.config/librarian/librarian.lock` - Pinned commit SHAs, frontmatter versions, and content hashes for deterministic sync across machines. Committed alongside `librarian.toml`.
 - `~/.local/share/librarian/sources/<source-name>/` - Cached git clones managed via system `git`.
+- `~/.local/share/librarian/builtin/skills/librarian/SKILL.md` - The `librarian` skill compiled into the binary, written here (when it differs) by every command that loads the config, and installed from here as the built-in source.
 - `~/.local/share/librarian/worktrees/<source-name>/<branch>/` - Default location for writable git worktrees created by `librarian worktree add`.
 - `~/.config/librarian/personal/` - Default local source for the user's own skills, commands and rules (`librarian new`, `librarian adopt`). Committed with the manifest.
 - `~/.local/share/librarian/state.json` - Per-machine ownership, installed-content hash registry, and `status --remote-ttl` upstream check cache (never committed).
@@ -24,11 +25,11 @@ All hashes are SHA-256 over file contents with `\r\n` normalized to `\n` (files 
 
 ### Sources
 
-1. **Marketplace git repos** containing `.claude-plugin/marketplace.json` (e.g. `techguysServers/skills`). Supports selecting specific plugins via `plugins = [...]`.
+1. **Marketplace git repos** containing `.claude-plugin/marketplace.json` (e.g. `anthropics/skills`). Supports selecting specific plugins via `plugins = [...]`. A plugin's skills are the folders its `skills` entry lists (a path or an array, relative to its `source`; each a skill folder or a folder of skill folders), else `<source>/skills/*`, so several plugins can share one `source` and pick different skills.
 2. **Standard skill git repos** containing `skills/*/SKILL.md` (and optional `commands/*.md`, `rules/*.md`). Supports selecting specific skills via `skills = [...]`.
 3. **Local directories** (`path = "..."` instead of `repo`; relative paths resolve against the config dir; `~/`, `~\`, drive letters and UNC paths are recognized). Same layout as 2. Not pinned: the lockfile records `commit = "local"` and content hashes, and every `sync` re-reads the directory.
 
-`librarian init` adds a local source named `librarian` pointing at the clone the binary was built from (`CARGO_MANIFEST_DIR`, filtered to `skills = ["librarian"]`) when that clone still exists, and installs it. On `init --remote`, if that source's path does not exist on this machine, it is repointed at this machine's clone.
+**Built-in source.** The `librarian` skill (`skills/librarian/SKILL.md`, which teaches agents the commands) is compiled into the binary and installed as a source named `librarian`, targeting `[defaults] targets`. It exists only in memory: it is never written to `librarian.toml` or `librarian.lock` (so machines on different versions never conflict), status shows its origin as `built-in`, and upgrading the binary then running `sync` updates it. The name is reserved: `add --name librarian` and `remove librarian` are refused, and a git source named `librarian` in `librarian.toml` is an error. A local `librarian` source written by versions before 1.3 is ignored, and `init` (after cloning) and `sync`/`update` (unless `--dry-run`) remove it from the file with a notice on stderr.
 
 Each source sets exactly one of `repo` or `path`. `commands = false` / `rules = false` skip those kinds.
 
@@ -92,7 +93,7 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 
 ### CLI Commands (v1.2)
 
-- `librarian init [--force] [--remote <url>] [--no-git]` - Starter `librarian.toml` with the `librarian` skill source, `git init` of the config folder, install of that skill, and a pointer to `claude-settings` (never applied by `init`). With `--remote` and an empty config folder: clone it and sync. With `--remote` on an existing setup: add `origin`.
+- `librarian init [--force] [--remote <url>] [--no-git]` - Starter `librarian.toml`, `git init` of the config folder, install of the built-in `librarian` skill, and a pointer to `claude-settings` (never applied by `init`). With `--remote` and an empty config folder: clone it and sync. With `--remote` on an existing setup: add `origin`.
 - `librarian status [--remote | --remote-ttl <duration>] [--all] [--check [--quiet]] [--warn] [--json]` - Skill, command & rule x CLI matrix. `--remote-ttl` (e.g. `30m`, `4h`, `1d`) caches the last upstream commit in `state.json` and only queries git remotes when the entry is older than the duration (or behind the lockfile). `--check` exits 1 when something is drifted, missing, outdated, in conflict, duplicated, behind in Claude's native plugin, or (with `--remote` / `--remote-ttl`) behind upstream. `--warn` prints one line on stdout when there is a problem (or an error) and always exits 0, for hooks. Annotated tags are compared by the commit they point to.
 - `librarian sync [--dry-run] [--force] [--json]` - Materialize `librarian.lock` into enabled CLI targets.
 - `librarian update [source] [--dry-run] [--force] [--json]` - Fetch latest upstream commits, update `librarian.lock`, sync, and print what changed per item with the commits that touched it.
@@ -111,6 +112,10 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 - `librarian worktree list [source] [--json]` - List active non-main worktrees created from configured git sources.
 - `librarian worktree remove <path|branch|source:branch> [--force] [--json]` - Remove a source worktree (refuses dirty worktrees unless `--force`; never removes the main cached clone).
 
+### Distribution
+
+Releases are prebuilt, self-contained binaries on GitHub Releases, built by `dist` (cargo-dist, `dist-workspace.toml`) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, and static musl Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, which run on any distribution or sandbox). Each release has a shell installer (`the-librarian-installer.sh`), a PowerShell installer (`the-librarian-installer.ps1`), SHA-256 checksums and GitHub build attestations. The binary needs only system `git` at run time. Versions come from release-please (`release-please-config.json`): merging its release PR tags `vX.Y.Z`, bumps `Cargo.toml`, `Cargo.lock` and the `librarian` skill's `metadata.version`, and starts the release workflow.
+
 ### Deferred
 
 - Custom arbitrary target directories
@@ -118,7 +123,7 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 - Subagents, MCP configs, project-local `.cursor`/`.claude` folders
 - Cursor native plugin detection (upstream ships `.cursor-plugin/plugin.json`)
 - Usage from Cursor and Gemini CLI (no comparable local logs)
-- Homebrew tap & GitHub Releases packaging (install is from a clone: `cargo install --path .`)
+- Homebrew tap, npm package, crates.io, and a self-update command (install and update with the release installers)
 - Personal overrides ("flavours") of a team skill under the same name; `new --from` with a new name covers it for now
 - Promoting a personal skill to a team repo (open a PR to that repo by hand)
 
