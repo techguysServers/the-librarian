@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use clap::Parser;
 use colored::Colorize;
 use serde::Serialize;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use the_librarian::changes::compare_locks;
-use the_librarian::cli::{Cli, Commands};
+use the_librarian::cli::{Cli, Commands, WorktreeAction};
 use the_librarian::config::{
     ArtifactKind, Config, SourceConfig, Target, infer_source_name, normalize_repo_url, starter_toml,
 };
@@ -18,8 +19,9 @@ use the_librarian::lock::Lockfile;
 use the_librarian::paths::{LibrarianPaths, canonicalize, looks_like_local_path};
 use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
+use the_librarian::status::RemoteCheck;
 use the_librarian::sync::{SyncOptions, SyncReport};
-use the_librarian::{claude_settings, explain, git, output, scaffold, stats, status, sync};
+use the_librarian::{claude_settings, explain, git, output, scaffold, stats, status, sync, worktree};
 
 fn main() -> ExitCode {
     match run() {
@@ -40,11 +42,11 @@ fn run() -> Result<ExitCode> {
 
     match cli.command {
         Commands::Init { force, remote, no_git } => cmd_init(&paths, force, remote.as_deref(), no_git),
-        Commands::Status { remote, all, check, quiet, warn, json } => {
+        Commands::Status { remote, remote_ttl, all, check, quiet, warn, json } => {
             if warn {
-                return Ok(cmd_status_warn(&paths, remote));
+                return Ok(cmd_status_warn(&paths, remote, remote_ttl.as_deref()));
             }
-            cmd_status(&paths, remote, all, check, quiet, json)
+            cmd_status(&paths, remote, remote_ttl.as_deref(), all, check, quiet, json)
         }
         Commands::Save { message, no_push, json } => cmd_save(&paths, message.as_deref(), no_push, json),
         Commands::Sync { dry_run, force, json } => {
@@ -85,6 +87,7 @@ fn run() -> Result<ExitCode> {
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
         Commands::Rules { target } => cmd_rules(&paths, target),
         Commands::ClaudeSettings { apply, json } => cmd_claude_settings(&paths, apply, json),
+        Commands::Worktree { action } => cmd_worktree(&paths, action),
     }
 }
 
@@ -94,7 +97,20 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
 }
 
 fn load_config(paths: &LibrarianPaths) -> Result<Config> {
-    Config::load(&paths.config_file())
+    let config = Config::load(&paths.config_file())?;
+    warn_unknown_keys(paths);
+    Ok(config)
+}
+
+/// Keys of librarian.toml the Librarian ignores, on stderr once per run (a typo such as
+/// `plugin` for `plugins` changes what gets installed). `doctor` reports them as findings.
+fn warn_unknown_keys(paths: &LibrarianPaths) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        for k in the_librarian::config::unknown_keys_in(&paths.config_file()) {
+            eprintln!("{} librarian.toml: {}; {}", "warn:".yellow().bold(), k.message(), k.hint());
+        }
+    });
 }
 
 fn load_config_or_default(paths: &LibrarianPaths) -> Result<Config> {
@@ -226,19 +242,35 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
     Ok(code)
 }
 
+fn resolve_remote_check(remote: bool, remote_ttl: Option<&str>) -> Result<RemoteCheck> {
+    if remote {
+        return Ok(RemoteCheck::Always);
+    }
+    match remote_ttl {
+        Some(raw) => Ok(RemoteCheck::Ttl(status::parse_duration(raw)?)),
+        None => Ok(RemoteCheck::Off),
+    }
+}
+
 fn cmd_status(
     paths: &LibrarianPaths,
     remote: bool,
+    remote_ttl: Option<&str>,
     all: bool,
     check: bool,
     quiet: bool,
     json: bool,
 ) -> Result<ExitCode> {
+    let remote_mode = resolve_remote_check(remote, remote_ttl)?;
     let config = load_config(paths)?;
     let lock = Lockfile::load_or_default(&paths.lock_file())?;
-    let state = MachineState::load_or_default(&paths.state_file())?;
+    let mut state = MachineState::load_or_default(&paths.state_file())?;
 
-    let report = status::build_status(paths, &config, &lock, &state, remote, all)?;
+    let (report, cache_dirty) =
+        status::build_status_with_remote(paths, &config, &lock, &mut state, remote_mode, all)?;
+    if cache_dirty {
+        state.save(&paths.state_file())?;
+    }
     let problems = report.problems();
     if json {
         let mut value = serde_json::to_value(&report)?;
@@ -267,12 +299,24 @@ fn cmd_status(
 }
 
 /// `status --warn`: one line for a SessionStart hook, never a failing exit code.
-fn cmd_status_warn(paths: &LibrarianPaths, remote: bool) -> ExitCode {
+fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str>) -> ExitCode {
     let result = (|| -> Result<Vec<String>> {
+        let remote_mode = resolve_remote_check(remote, remote_ttl)?;
         let config = load_config(paths)?;
         let lock = Lockfile::load_or_default(&paths.lock_file())?;
-        let state = MachineState::load_or_default(&paths.state_file())?;
-        Ok(status::build_status(paths, &config, &lock, &state, remote, false)?.problems())
+        let mut state = MachineState::load_or_default(&paths.state_file())?;
+        let (report, cache_dirty) = status::build_status_with_remote(
+            paths,
+            &config,
+            &lock,
+            &mut state,
+            remote_mode,
+            false,
+        )?;
+        if cache_dirty {
+            let _ = state.save(&paths.state_file());
+        }
+        Ok(report.problems())
     })();
     match result {
         Ok(problems) if problems.is_empty() => {}
@@ -431,6 +475,14 @@ fn resolve_and_sync(
 ) -> Result<SyncReport> {
     let before = lock.clone();
     let warnings = sync::resolve_sources(paths, config, lock, filter)?;
+    let now = Utc::now();
+    for src in config.sources.iter().filter(|s| !s.is_local()) {
+        let refreshed = filter.is_some_and(|f| f.is_empty() || f.contains(&src.name))
+            || !before.sources.contains_key(&src.name);
+        if refreshed && let Some(locked) = lock.sources.get(&src.name) {
+            state.set_remote_commit(&src.name, &src.repo, src.git_ref.as_deref(), &locked.commit, now);
+        }
+    }
     let mut report = sync::run_sync(paths, config, lock, state, opts)?;
     report.warnings.extend(warnings);
     report.changes = compare_locks(paths, config, &before, lock, false);
@@ -762,7 +814,8 @@ fn cmd_adopt(
 }
 
 fn cmd_doctor(paths: &LibrarianPaths, remote: bool, strict: bool, json: bool) -> Result<ExitCode> {
-    let config = load_config(paths)?;
+    // Not load_config: doctor reports unknown keys as findings, not as stderr warnings.
+    let config = Config::load(&paths.config_file())?;
     let lock = Lockfile::load_or_default(&paths.lock_file())?;
     let state = MachineState::load_or_default(&paths.state_file())?;
     let report = run_doctor(paths, &config, &lock, &state, remote)?;
@@ -839,5 +892,55 @@ fn cmd_rules(paths: &LibrarianPaths, target: Target) -> Result<ExitCode> {
     sections.sort_by(|a, b| a.0.cmp(&b.0));
     let body: Vec<String> = sections.into_iter().map(|(_, s)| s).collect();
     println!("{}", body.join("\n\n"));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_worktree(paths: &LibrarianPaths, action: WorktreeAction) -> Result<ExitCode> {
+    let config = load_config(paths)?;
+    match action {
+        WorktreeAction::Add {
+            target,
+            branch,
+            base,
+            path,
+            json,
+        } => {
+            let lock = Lockfile::load_or_default(&paths.lock_file())?;
+            let created = worktree::add_worktree(
+                paths,
+                &config,
+                &lock,
+                &target,
+                &branch,
+                base.as_deref(),
+                path.as_deref(),
+            )?;
+            if json {
+                print_json(&created)?;
+            } else {
+                output::print_worktree_created(&created);
+            }
+        }
+        WorktreeAction::List { source, json } => {
+            let list = worktree::list_worktrees(paths, &config, source.as_deref())?;
+            if json {
+                print_json(&list)?;
+            } else {
+                output::print_worktree_list(&list);
+            }
+        }
+        WorktreeAction::Remove {
+            target,
+            force,
+            json,
+        } => {
+            let removed = worktree::remove_worktree(paths, &config, &target, force)?;
+            if json {
+                print_json(&removed)?;
+            } else {
+                output::print_worktree_removed(&removed);
+            }
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }

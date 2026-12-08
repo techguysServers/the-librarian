@@ -457,3 +457,143 @@ fn sync_points_at_claude_settings_until_they_are_applied() {
     assert!(!err.contains("claude-settings"), "{err}");
     assert!(sync_json(h).get("claude_settings").is_none());
 }
+
+#[test]
+fn commands_keep_your_librarian_toml_comments_and_flag_typos() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    let toml_path = h.join(".config/librarian/librarian.toml");
+    let starter = fs::read_to_string(&toml_path).unwrap();
+    assert!(starter.contains("# Personal skills, commands and rules"), "{starter}");
+
+    let (code, out, err) = librarian(h, &["new", "skill", "demo", "-d", "A demo skill.", "--sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let after = fs::read_to_string(&toml_path).unwrap();
+    assert!(after.starts_with(&starter), "the starter text changed:\n{after}");
+    assert!(after.ends_with("\n[[sources]]\nname = \"personal\"\npath = \"personal\"\n"), "{after}");
+
+    // `plugin` for `plugins` would otherwise widen what gets installed without a word.
+    fs::write(&toml_path, format!("{after}plugin = [\"engineering\"]\n")).unwrap();
+    let (code, _, err) = librarian(h, &["status"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("unknown key `plugin` in source 'personal'").count(), 1, "{err}");
+    assert!(err.contains("rename it to `plugins`"), "{err}");
+
+    let (code, out, err) = librarian(h, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("unknown key"), "doctor reports it as a finding, not on stderr: {err}");
+    assert!(out.contains("\"config.unknown-key\""), "{out}");
+    assert_eq!(librarian(h, &["doctor", "--strict"]).0, 1);
+}
+
+#[test]
+fn status_remote_ttl_caches_upstream_checks_and_refreshes_on_update() {
+    let home = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+    let h = home.path();
+    let r = repo.path();
+    create_marketplace(r);
+
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    let (code, out, err) = librarian(
+        h,
+        &["add", r.to_str().unwrap(), "--name", "team", "--plugin", "engineering"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+
+    // Seed the TTL cache while up to date: no warning.
+    let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.trim().is_empty(), "expected no warning when up to date: {out}");
+
+    // Push a new upstream commit.
+    write(
+        &r.join("plugins/engineering/skills/grilling/SKILL.md"),
+        "---\nname: grilling\ndescription: Grill the plan harder.\nmetadata:\n  version: 1.0.1\n---\nUpdated.\n",
+    );
+    commit_all(r, "bump grilling");
+
+    // Within TTL, cached result is reused (no network check, still silent).
+    let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.trim().is_empty(), "expected cached clean status within TTL: {out}");
+
+    // `--remote-ttl 0s` bypasses the cache and detects the update.
+    let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "0s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("source 'team' has upstream updates"), "{out}");
+
+    // `--remote-ttl 4h` now remembers the outdated remote commit without hitting upstream again.
+    let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("source 'team' has upstream updates"), "{out}");
+
+    // After `librarian update`, the cache is refreshed so `--remote-ttl 4h` goes silent immediately.
+    let (code, out, err) = librarian(h, &["update", "team"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.trim().is_empty(), "expected clean status right after update: {out}");
+}
+
+#[test]
+fn worktree_add_list_remove_for_git_source_and_item() {
+    let home = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+    let h = home.path();
+    let r = repo.path();
+    create_marketplace(r);
+
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    let (code, out, err) = librarian(
+        h,
+        &["add", r.to_str().unwrap(), "--name", "team", "--plugin", "engineering"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+
+    let lock_before = fs::read(h.join(".config/librarian/librarian.lock")).unwrap();
+    let cached_head_before = git(&h.join(".local/share/librarian/sources/team"), &["rev-parse", "HEAD"]);
+
+    // Add a worktree by skill name.
+    let (code, out, err) = librarian(h, &["worktree", "add", "grilling", "papercut/fix-grilling", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let created: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(created["source"], "team");
+    assert_eq!(created["branch"], "papercut/fix-grilling");
+    let wt_path = Path::new(created["path"].as_str().unwrap());
+    let item_path = Path::new(created["item_path"].as_str().unwrap());
+    assert!(wt_path.is_dir(), "worktree created at {}", wt_path.display());
+    assert!(item_path.join("SKILL.md").is_file(), "item path points at skill folder");
+
+    // Cached clone HEAD is untouched and a no-op sync keeps librarian.lock byte-identical.
+    let cached_head_after = git(&h.join(".local/share/librarian/sources/team"), &["rev-parse", "HEAD"]);
+    assert_eq!(cached_head_before, cached_head_after);
+    assert_eq!(librarian(h, &["sync"]).0, 0);
+    assert_eq!(fs::read(h.join(".config/librarian/librarian.lock")).unwrap(), lock_before);
+
+    // `worktree list` shows the new worktree and excludes the cached clone itself.
+    let (code, out, err) = librarian(h, &["worktree", "list", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{out}");
+    assert_eq!(arr[0]["branch"], "papercut/fix-grilling");
+
+    // Dirty worktree refuses removal without --force, succeeds with --force.
+    write(&wt_path.join("dirty.txt"), "uncommitted");
+    let (code, _, _) = librarian(h, &["worktree", "remove", "papercut/fix-grilling"]);
+    assert_eq!(code, 1);
+    let (code, out, err) = librarian(h, &["worktree", "remove", "papercut/fix-grilling", "--force", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!wt_path.exists());
+
+    // Local sources are refused cleanly.
+    assert_eq!(librarian(h, &["new", "skill", "mine", "-d", "My skill.", "--sync"]).0, 0);
+    let (code, _, err) = librarian(h, &["worktree", "add", "personal", "papercut/nope"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("local directory"), "{err}");
+    let (code, _, err) = librarian(h, &["worktree", "add", "mine", "papercut/nope"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("local source 'personal'"), "{err}");
+}

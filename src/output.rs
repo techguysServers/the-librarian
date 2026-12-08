@@ -7,6 +7,7 @@ use crate::config::{ArtifactKind, LOCAL_COMMIT};
 use crate::hash::short_hash;
 use crate::status::{CellState, StatusReport, TargetCell};
 use crate::sync::{SyncActionKind, SyncReport};
+use crate::worktree::{WorktreeCreated, WorktreeRecord, WorktreeRemoved};
 
 pub fn print_status(report: &StatusReport) {
     if !report.sources.is_empty() {
@@ -626,6 +627,71 @@ fn mentions_permission_denied(text: &str) -> bool {
             let rest = &text[i + DENIED.len()..];
             !rest.starts_with(" (") || rest.starts_with(" (os error")
         })
+}
+
+pub fn print_worktree_created(w: &WorktreeCreated) {
+    println!(
+        "{} worktree for {} on {} (from {})",
+        "created".green().bold(),
+        w.source.bold(),
+        w.branch.cyan(),
+        w.base.dimmed()
+    );
+    println!("  path: {}", w.path.display());
+    if let (Some(kind), Some(name), Some(item_path)) = (w.item_kind, &w.item_name, &w.item_path) {
+        println!("  item: {} {} -> {}", kind, display_name(kind, name), item_path.display());
+    }
+    println!(
+        "  {}",
+        format!("Remove when done: librarian worktree remove {}", w.branch).dimmed()
+    );
+}
+
+pub fn print_worktree_list(records: &[WorktreeRecord]) {
+    if records.is_empty() {
+        println!("No active source worktrees.");
+        return;
+    }
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL_CONDENSED)
+        .set_content_arrangement(ContentArrangement::Dynamic);
+    table.set_header(vec!["Source", "Branch", "Head", "Path"]);
+    for r in records {
+        let branch = match (&r.branch, r.prunable) {
+            (Some(b), true) => Cell::new(format!("{b} (prunable)")).fg(Color::Yellow),
+            (Some(b), false) => Cell::new(b).fg(Color::Cyan),
+            (None, true) => Cell::new("detached (prunable)").fg(Color::Yellow),
+            (None, false) => Cell::new("detached").fg(Color::DarkGrey),
+        };
+        let head = r
+            .head
+            .as_deref()
+            .map(short_hash)
+            .unwrap_or("-");
+        table.add_row(vec![
+            Cell::new(&r.source),
+            branch,
+            Cell::new(head),
+            Cell::new(r.path.display().to_string()),
+        ]);
+    }
+    println!("{table}");
+}
+
+pub fn print_worktree_removed(w: &WorktreeRemoved) {
+    let branch = w
+        .branch
+        .as_deref()
+        .map(|b| format!(" ({b})"))
+        .unwrap_or_default();
+    println!(
+        "{} worktree for {}{}: {}",
+        "removed".yellow().bold(),
+        w.source.bold(),
+        branch,
+        w.path.display()
+    );
 }
 
 #[cfg(test)]

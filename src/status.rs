@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
+use chrono::{Duration, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -125,6 +126,44 @@ impl StatusReport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteCheck {
+    Off,
+    Always,
+    Ttl(Duration),
+}
+
+/// Parse a short human duration (`30s`, `15m`, `4h`, `1d`, or `0`).
+pub fn parse_duration(raw: &str) -> Result<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("invalid duration '{raw}': expected a number followed by s, m, h, or d (e.g. 30m, 4h, 1d)");
+    }
+    if s == "0" {
+        return Ok(Duration::zero());
+    }
+    let split = s.len().saturating_sub(1);
+    let (num_str, unit) = s.split_at(split);
+    let n: i64 = num_str.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid duration '{raw}': expected a number followed by s, m, h, or d (e.g. 30m, 4h, 1d)"
+        )
+    })?;
+    if n < 0 {
+        bail!("invalid duration '{raw}': duration must not be negative");
+    }
+    match unit {
+        "s" | "S" => Duration::try_seconds(n),
+        "m" | "M" => Duration::try_minutes(n),
+        "h" | "H" => Duration::try_hours(n),
+        "d" | "D" => Duration::try_days(n),
+        _ => bail!(
+            "invalid duration '{raw}': unknown unit '{unit}' (use s, m, h, or d, e.g. 30m, 4h, 1d)"
+        ),
+    }
+    .ok_or_else(|| anyhow::anyhow!("invalid duration '{raw}': value out of range"))
+}
+
 pub fn build_status(
     paths: &LibrarianPaths,
     config: &Config,
@@ -133,6 +172,21 @@ pub fn build_status(
     check_remote: bool,
     include_unmanaged_rows: bool,
 ) -> Result<StatusReport> {
+    let mut state_copy = state.clone();
+    let mode = if check_remote { RemoteCheck::Always } else { RemoteCheck::Off };
+    let (report, _) =
+        build_status_with_remote(paths, config, lock, &mut state_copy, mode, include_unmanaged_rows)?;
+    Ok(report)
+}
+
+pub fn build_status_with_remote(
+    paths: &LibrarianPaths,
+    config: &Config,
+    lock: &Lockfile,
+    state: &mut MachineState,
+    remote: RemoteCheck,
+    include_unmanaged_rows: bool,
+) -> Result<(StatusReport, bool)> {
     let mut targets = config.active_targets();
     if !targets.contains(&Target::Agents) && paths.target_skills_dir(Target::Agents).is_dir() {
         // ~/.agents/skills is read by Codex and Gemini CLI, so show it even when unconfigured.
@@ -140,17 +194,47 @@ pub fn build_status(
     }
     let plan = plan_desired(paths, config, lock).ok();
     let claude_plugins = ClaudePluginIndex::scan(&paths.claude_installed_plugins_file());
+    let now = Utc::now();
+    let mut cache_dirty = false;
 
-    // 1. Source summaries (with optional remote check)
+    // 1. Source summaries (with optional remote check or TTL cache)
     let mut sources = Vec::new();
     for src in &config.sources {
         let locked = lock.sources.get(&src.name);
         let locked_commit = locked.map(|l| l.commit.clone());
         let artifact_count = locked.map(|l| l.artifacts.len()).unwrap_or(0);
-        let (remote_commit, remote_error) = if check_remote && !src.is_local() {
-            match git::remote_head_commit(&src.repo, src.git_ref.as_deref()) {
-                Ok(sha) => (Some(sha), None),
-                Err(e) => (None, Some(e.to_string())),
+        let (remote_commit, remote_error) = if remote != RemoteCheck::Off && !src.is_local() {
+            let cached = match remote {
+                RemoteCheck::Ttl(ttl) => state
+                    .fresh_remote_commit(&src.name, &src.repo, src.git_ref.as_deref(), ttl, now)
+                    .map(str::to_string)
+                    .filter(|c| match locked_commit.as_deref() {
+                        // If the lockfile moved ahead of the cached remote commit, refresh instead
+                        // of falsely reporting an upstream update.
+                        Some(l) if l != c => {
+                            git::is_newer_commit(&paths.source_dir(src), c, l) != Some(true)
+                        }
+                        _ => true,
+                    }),
+                _ => None,
+            };
+            if let Some(sha) = cached {
+                (Some(sha), None)
+            } else {
+                match git::remote_head_commit(&src.repo, src.git_ref.as_deref()) {
+                    Ok(sha) => {
+                        state.set_remote_commit(
+                            &src.name,
+                            &src.repo,
+                            src.git_ref.as_deref(),
+                            &sha,
+                            now,
+                        );
+                        cache_dirty = true;
+                        (Some(sha), None)
+                    }
+                    Err(e) => (None, Some(e.to_string())),
+                }
             }
         } else {
             (None, None)
@@ -447,12 +531,15 @@ pub fn build_status(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    Ok(StatusReport {
-        targets,
-        sources,
-        rows,
-        unmanaged,
-    })
+    Ok((
+        StatusReport {
+            targets,
+            sources,
+            rows,
+            unmanaged,
+        },
+        cache_dirty,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,4 +780,23 @@ fn list_disk_commands(dir: &Path, ext: &str) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_durations() {
+        assert_eq!(parse_duration("0").unwrap(), Duration::zero());
+        assert_eq!(parse_duration("0s").unwrap(), Duration::zero());
+        assert_eq!(parse_duration("30s").unwrap(), Duration::seconds(30));
+        assert_eq!(parse_duration("15m").unwrap(), Duration::minutes(15));
+        assert_eq!(parse_duration("4h").unwrap(), Duration::hours(4));
+        assert_eq!(parse_duration("1d").unwrap(), Duration::days(1));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("-5m").is_err());
+        assert!(parse_duration("4w").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
 }

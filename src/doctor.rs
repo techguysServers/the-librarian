@@ -109,6 +109,11 @@ pub fn run_doctor(
     let visible = visible_skills(paths, &plugins);
     let mut skills_checked = 0;
 
+    for k in crate::config::unknown_keys_in(&paths.config_file()) {
+        let code = if k.removed { "config.removed-key" } else { "config.unknown-key" };
+        out.push(Severity::Warn, code, "librarian.toml", None, k.message(), Some(k.hint()));
+    }
+
     // Sources
     for src in &config.sources {
         let dir = paths.source_dir(src);

@@ -92,7 +92,7 @@ impl fmt::Display for ArtifactKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -106,7 +106,7 @@ fn default_version() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Defaults {
     #[serde(default = "default_targets")]
     pub targets: Vec<Target>,
@@ -128,7 +128,11 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
     /// Git URL of the source. Exactly one of `repo` or `path` is set.
@@ -146,10 +150,221 @@ pub struct SourceConfig {
     pub skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<Target>>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub commands: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub rules: bool,
+}
+
+/// Keys `librarian.toml` reads, per table. Anything else is reported by [`unknown_keys`].
+const TOP_KEYS: &[&str] = &["version", "defaults", "sources"];
+const DEFAULTS_KEYS: &[&str] = &["targets"];
+const SOURCE_KEYS: &[&str] =
+    &["name", "repo", "path", "ref", "plugins", "skills", "targets", "commands", "rules"];
+/// Source keys earlier versions read (`web`: the page template of `librarian view`, removed in
+/// v1.2). Still ignored, reported as no longer used.
+const REMOVED_SOURCE_KEYS: &[&str] = &["web"];
+/// Names people reach for, mapped to the key that means it.
+const KEY_ALIASES: &[(&str, &str)] = &[
+    ("url", "repo"),
+    ("git", "repo"),
+    ("repository", "repo"),
+    ("dir", "path"),
+    ("directory", "path"),
+    ("local", "path"),
+    ("branch", "ref"),
+    ("tag", "ref"),
+    ("rev", "ref"),
+];
+
+/// A key in `librarian.toml` the Librarian ignores: usually a typo (`plugin` for `plugins`),
+/// which would otherwise change what is installed without a word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownKey {
+    /// `""` for the top level, `defaults`, or `sources.<name>` (`sources.#<n>` when unnamed).
+    pub table: String,
+    pub key: String,
+    /// The key it was probably meant to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<&'static str>,
+    /// A key an earlier version read and this one no longer uses.
+    pub removed: bool,
+}
+
+impl UnknownKey {
+    fn place(&self) -> String {
+        match self.table.as_str() {
+            "" => "at the top level".to_string(),
+            "defaults" => "in [defaults]".to_string(),
+            t => format!("in source '{}'", t.strip_prefix("sources.").unwrap_or(t)),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        if self.removed {
+            format!("`{}` {} is no longer used and is ignored", self.key, self.place())
+        } else {
+            format!("unknown key `{}` {} is ignored", self.key, self.place())
+        }
+    }
+
+    pub fn hint(&self) -> String {
+        match self.suggestion {
+            Some(s) => format!("rename it to `{s}`"),
+            None => "remove it from librarian.toml".to_string(),
+        }
+    }
+}
+
+/// Keys of `raw` (the text of a `librarian.toml`) that the Librarian does not read. Empty when
+/// `raw` is not valid TOML: loading reports that.
+pub fn unknown_keys(raw: &str) -> Vec<UnknownKey> {
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut check = |table: String, t: &dyn toml_edit::TableLike, known: &[&'static str]| {
+        for (key, _) in t.iter() {
+            if known.contains(&key) {
+                continue;
+            }
+            let removed = known == SOURCE_KEYS && REMOVED_SOURCE_KEYS.contains(&key);
+            out.push(UnknownKey {
+                table: table.clone(),
+                key: key.to_string(),
+                suggestion: if removed { None } else { suggest_key(key, known) },
+                removed,
+            });
+        }
+    };
+    let root = doc.as_table();
+    check(String::new(), root, TOP_KEYS);
+    if let Some(defaults) = root.get("defaults").and_then(|i| i.as_table_like()) {
+        check("defaults".into(), defaults, DEFAULTS_KEYS);
+    }
+    let sources: Vec<&dyn toml_edit::TableLike> = match root.get("sources") {
+        Some(toml_edit::Item::ArrayOfTables(aot)) => {
+            aot.iter().map(|t| t as &dyn toml_edit::TableLike).collect()
+        }
+        Some(item) => item
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_inline_table())
+                    .map(|t| t as &dyn toml_edit::TableLike)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    for (i, src) in sources.into_iter().enumerate() {
+        let name = match src.get("name").and_then(|n| n.as_str()) {
+            Some(n) => format!("sources.{n}"),
+            None => format!("sources.#{}", i + 1),
+        };
+        check(name, src, SOURCE_KEYS);
+    }
+    out
+}
+
+/// [`unknown_keys`] of the file at `path` (empty when it cannot be read).
+pub fn unknown_keys_in(path: &Path) -> Vec<UnknownKey> {
+    fs::read_to_string(path).map(|raw| unknown_keys(&raw)).unwrap_or_default()
+}
+
+fn suggest_key(key: &str, known: &[&'static str]) -> Option<&'static str> {
+    let lower = key.to_ascii_lowercase();
+    if let Some((_, to)) = KEY_ALIASES.iter().find(|(from, _)| *from == lower)
+        && known.contains(to)
+    {
+        return known.iter().copied().find(|k| k == to);
+    }
+    let max = if lower.len() <= 4 { 1 } else { 2 };
+    known
+        .iter()
+        .map(|k| (edit_distance(&lower, k), *k))
+        .filter(|(d, _)| *d <= max)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The TOML value of `item` as plain data, so `["a", "b"]` and a multi-line array with
+/// comments compare equal.
+fn plain_value(item: &toml_edit::Item) -> Option<toml::Value> {
+    let v = item.as_value()?;
+    toml::from_str::<toml::Table>(&format!("v = {v}")).ok()?.remove("v")
+}
+
+fn parse_table<T: serde::de::DeserializeOwned>(table: &toml_edit::Table) -> Option<T> {
+    toml::from_str(&table.to_string()).ok()
+}
+
+/// `value` serialized as a table with no position in any document, so `toml_edit` places it
+/// after its siblings.
+fn fresh_table<T: Serialize>(value: &T) -> Option<toml_edit::Table> {
+    let doc: toml_edit::DocumentMut = toml::to_string(value).ok()?.parse().ok()?;
+    let mut table = toml_edit::Table::new();
+    for (k, v) in doc.as_table().iter() {
+        table.insert(k, v.clone());
+    }
+    table.decor_mut().set_prefix("\n");
+    Some(table)
+}
+
+/// Write `want` into `table`, rewriting only the keys whose values changed and dropping the
+/// keys `want` no longer sets. Comments, formatting, key order and unknown keys stay.
+fn reconcile<T>(table: &mut toml_edit::Table, want: &T) -> Option<()>
+where
+    T: Serialize + serde::de::DeserializeOwned + PartialEq,
+{
+    if parse_table::<T>(table).as_ref() == Some(want) {
+        return Some(());
+    }
+    let fresh = fresh_table(want)?;
+    for (key, item) in fresh.iter() {
+        if table.get(key).and_then(plain_value) == plain_value(item) {
+            continue;
+        }
+        match table.get_mut(key).and_then(|i| i.as_value_mut()) {
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = item.as_value()?.clone();
+                *old.decor_mut() = decor;
+            }
+            None => {
+                table.insert(key, item.clone());
+            }
+        }
+    }
+    // A key `want` leaves out is either at its default (`commands = true`: kept, it says the
+    // same thing), unknown (kept), or set to something `want` no longer has (removed).
+    let extra: Vec<String> = table
+        .iter()
+        .map(|(k, _)| k.to_string())
+        .filter(|k| !fresh.contains_key(k))
+        .collect();
+    for key in extra {
+        let mut without = table.clone();
+        without.remove(&key);
+        if parse_table::<T>(&without) != parse_table::<T>(table) {
+            table.remove(&key);
+        }
+    }
+    (parse_table::<T>(table).as_ref() == Some(want)).then_some(())
 }
 
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.
@@ -200,14 +415,89 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Write the config, editing the existing file in place: comments, formatting and keys the
+    /// Librarian does not know are kept, and a file that already says the same is not touched.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
+        let existing = fs::read_to_string(path).ok();
+        let body = match existing.as_deref().and_then(|raw| self.render_into(raw)) {
+            Some(body) => body,
+            None => toml::to_string_pretty(self).context("Failed to serialize librarian.toml")?,
+        };
+        if existing.as_deref() == Some(body.as_str()) {
+            return Ok(());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).context("Failed to serialize librarian.toml")?;
         fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))?;
         Ok(())
+    }
+
+    /// `raw` with this config written into it, changing only what differs. None when `raw` is
+    /// not TOML or has a shape this cannot edit (inline `sources`), or when the result would
+    /// not read back as this config; the caller then writes a fresh file.
+    fn render_into(&self, raw: &str) -> Option<String> {
+        use toml_edit::{ArrayOfTables, Item};
+        if toml::from_str::<Config>(raw).ok().as_ref() == Some(self) {
+            return Some(raw.to_string());
+        }
+        let mut doc: toml_edit::DocumentMut = raw.parse().ok()?;
+        let root = doc.as_table_mut();
+
+        let version = toml_edit::value(i64::from(self.version));
+        match root.get_mut("version").and_then(|i| i.as_value_mut()) {
+            Some(old) if plain_value(&Item::Value(old.clone())) == plain_value(&version) => {}
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = version.as_value()?.clone();
+                *old.decor_mut() = decor;
+            }
+            None if self.version == default_version() => {}
+            None => {
+                root.insert("version", version);
+            }
+        }
+
+        match root.get_mut("defaults") {
+            Some(item) => reconcile(item.as_table_mut()?, &self.defaults)?,
+            None if self.defaults == Defaults::default() => {}
+            None => {
+                root.insert("defaults", Item::Table(fresh_table(&self.defaults)?));
+            }
+        }
+
+        if root.get("sources").is_none() {
+            root.insert("sources", Item::ArrayOfTables(ArrayOfTables::new()));
+        }
+        let aot = root.get_mut("sources")?.as_array_of_tables_mut()?;
+        let name_at = |aot: &ArrayOfTables, i: usize| {
+            aot.get(i)
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::to_string)
+        };
+        let mut i = 0;
+        while i < aot.len() {
+            let name = name_at(aot, i);
+            if self.sources.iter().any(|s| Some(&s.name) == name.as_ref()) {
+                i += 1;
+            } else {
+                aot.remove(i);
+            }
+        }
+        for src in &self.sources {
+            match (0..aot.len()).find(|&i| name_at(aot, i).as_deref() == Some(src.name.as_str())) {
+                Some(i) => reconcile(aot.get_mut(i)?, src)?,
+                None => aot.push(fresh_table(src)?),
+            }
+        }
+        if aot.is_empty() {
+            root.remove("sources");
+        }
+
+        let body = doc.to_string();
+        (toml::from_str::<Config>(&body).ok().as_ref() == Some(self)).then_some(body)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -333,6 +623,125 @@ mod tests {
             normalize_repo_url("git@github.com:org/repo.git"),
             "git@github.com:org/repo.git"
         );
+    }
+
+    const HAND_WRITTEN: &str = r#"version = 1 # schema
+
+# Where everything goes.
+[defaults]
+targets = [
+    "claude",   # the main one
+    "cursor",
+]
+
+# Team skills.
+[[sources]]
+name = "team"
+repo = "https://github.com/o/team.git"
+plugins = ["engineering"]
+commands = true
+favourite = "yes"
+
+# My own.
+[[sources]]
+name = "personal"
+path = "personal"  # next to this file
+"#;
+
+    fn save_and_read(cfg: &Config, raw: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("librarian.toml");
+        fs::write(&path, raw).unwrap();
+        cfg.save(&path).unwrap();
+        let body = fs::read_to_string(&path).unwrap();
+        assert_eq!(&toml::from_str::<Config>(&body).unwrap(), cfg, "{body}");
+        body
+    }
+
+    #[test]
+    fn saving_an_unchanged_config_leaves_the_file_alone() {
+        let cfg: Config = toml::from_str(HAND_WRITTEN).unwrap();
+        assert_eq!(save_and_read(&cfg, HAND_WRITTEN), HAND_WRITTEN);
+    }
+
+    #[test]
+    fn saving_edits_only_what_changed() {
+        let mut cfg: Config = toml::from_str(HAND_WRITTEN).unwrap();
+        cfg.sources[0].plugins.push("design".into());
+        cfg.sources[1].path = Some("~/skills".into());
+        let body = save_and_read(&cfg, HAND_WRITTEN);
+        let expected = HAND_WRITTEN
+            .replace(r#"plugins = ["engineering"]"#, r#"plugins = ["engineering", "design"]"#)
+            .replace(r#"path = "personal"  # next"#, r#"path = "~/skills"  # next"#);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn saving_adds_and_removes_sources_without_touching_the_rest() {
+        let mut cfg: Config = toml::from_str(HAND_WRITTEN).unwrap();
+        cfg.sources.remove(1);
+        cfg.sources.push(SourceConfig {
+            name: "extra".into(),
+            repo: "https://github.com/o/extra.git".into(),
+            skills: vec!["one".into()],
+            git_ref: Some("v2".into()),
+            commands: false,
+            rules: true,
+            ..Default::default()
+        });
+        let body = save_and_read(&cfg, HAND_WRITTEN);
+        assert!(body.starts_with("version = 1 # schema\n\n# Where everything goes."), "{body}");
+        assert!(body.contains("\"claude\",   # the main one"), "{body}");
+        assert!(body.contains("# Team skills.\n[[sources]]\nname = \"team\""), "{body}");
+        assert!(body.contains("favourite = \"yes\""), "{body}");
+        assert!(!body.contains("personal"), "{body}");
+        assert!(
+            body.ends_with(
+                "\n[[sources]]\nname = \"extra\"\nrepo = \"https://github.com/o/extra.git\"\nref = \"v2\"\nskills = [\"one\"]\ncommands = false\n"
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn saving_drops_a_key_set_back_to_its_default() {
+        let raw = "[[sources]]\nname = \"a\"\nrepo = \"r\"\nref = \"main\"\ncommands = false\nrules = true\n";
+        let mut cfg: Config = toml::from_str(raw).unwrap();
+        cfg.sources[0].git_ref = None;
+        cfg.sources[0].commands = true;
+        assert_eq!(save_and_read(&cfg, raw), "[[sources]]\nname = \"a\"\nrepo = \"r\"\nrules = true\n");
+    }
+
+    #[test]
+    fn a_new_file_is_written_from_scratch() {
+        let cfg = Config {
+            sources: vec![SourceConfig { name: "p".into(), path: Some("personal".into()), commands: true, rules: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let body = save_and_read(&cfg, "not = [valid");
+        assert!(body.contains("name = \"p\"\npath = \"personal\"\n"), "{body}");
+        assert!(!body.contains("commands"), "{body}");
+    }
+
+    #[test]
+    fn reports_unknown_keys_with_a_suggestion() {
+        let raw = "verison = 1\n[defaults]\ntarget = [\"claude\"]\n[[sources]]\nname = \"team\"\nurl = \"x\"\nplugin = [\"a\"]\nweb = \"{url}\"\nzzz = 1\n[[sources]]\npath = \"p\"\nskils = []\n";
+        let found: Vec<(String, String, Option<&str>, bool)> = unknown_keys(raw)
+            .into_iter()
+            .map(|k| (k.table, k.key, k.suggestion, k.removed))
+            .collect();
+        let s = |a: &str, b: &str, c: Option<&'static str>, d| (a.to_string(), b.to_string(), c, d);
+        assert_eq!(found, vec![
+            s("", "verison", Some("version"), false),
+            s("defaults", "target", Some("targets"), false),
+            s("sources.team", "url", Some("repo"), false),
+            s("sources.team", "plugin", Some("plugins"), false),
+            s("sources.team", "web", None, true),
+            s("sources.team", "zzz", None, false),
+            s("sources.#2", "skils", Some("skills"), false),
+        ]);
+        assert!(unknown_keys(HAND_WRITTEN.replace("favourite = \"yes\"\n", "").as_str()).is_empty());
+        assert!(unknown_keys(starter_toml()).is_empty());
     }
 
     #[test]
