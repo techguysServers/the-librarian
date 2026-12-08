@@ -114,7 +114,7 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 
 ### Distribution
 
-Releases are prebuilt, self-contained binaries on GitHub Releases, built by `dist` (cargo-dist, `dist-workspace.toml`) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, and static musl Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, which run on any distribution or sandbox). Each release has a shell installer (`the-librarian-installer.sh`), a PowerShell installer (`the-librarian-installer.ps1`), SHA-256 checksums and GitHub build attestations. The binary needs only system `git` at run time. Versions come from release-please (`release-please-config.json`): merging its release PR tags `vX.Y.Z`, bumps `Cargo.toml`, `Cargo.lock` and the `librarian` skill's `metadata.version`, and starts the release workflow.
+Releases are prebuilt, self-contained binaries on GitHub Releases, built by `dist` (cargo-dist, `dist-workspace.toml`) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, and static musl Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, which run on any distribution or sandbox). Each release has a shell installer (`the-librarian-installer.sh`), a PowerShell installer (`the-librarian-installer.ps1`), and SHA-256 checksums. The binary needs only system `git` at run time. Versions come from release-please (`release-please-config.json`): merging its release PR tags `vX.Y.Z`, bumps `Cargo.toml`, `Cargo.lock` and the `librarian` skill's `metadata.version`, and starts the release workflow.
 
 ### Deferred
 

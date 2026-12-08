@@ -17,8 +17,9 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
-# Publish GitHub build attestations, so `gh attestation verify` can check a download
-github-attestations = true
+# GitHub build attestations need a public repository (or a paid plan): set this to true, run
+# `dist generate`, and restore the attestation note in SECURITY.md once the repository is public
+github-attestations = false
 # release-please creates the tag and the GitHub Release, then starts this workflow by
 # workflow_dispatch (a tag pushed with GITHUB_TOKEN would not trigger it); dist uploads to it
 dispatch-releases = true
