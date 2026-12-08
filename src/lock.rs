@@ -63,7 +63,7 @@ impl Lockfile {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("Failed to serialize librarian.lock")?;
         let header = "# Managed by The Librarian. Commit this file alongside librarian.toml.\n\n";

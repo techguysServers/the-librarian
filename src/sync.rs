@@ -616,9 +616,9 @@ fn sync_rule_blocks(
                     if !opts.dry_run {
                         let rest = rules::remove_block(text);
                         if rest.trim().is_empty() {
-                            fs::remove_file(&file)?;
+                            fs::remove_file(&file).with_context(|| format!("Failed to remove {file_label}"))?;
                         } else {
-                            fs::write(&file, rest)?;
+                            fs::write(&file, rest).with_context(|| format!("Failed to write {file_label}"))?;
                         }
                         state.remove(target, ArtifactKind::Rule, RULES_BLOCK);
                     }
@@ -668,7 +668,7 @@ fn sync_rule_blocks(
         if !opts.dry_run {
             if write {
                 if let Some(parent) = file.parent() {
-                    fs::create_dir_all(parent)?;
+                    create_dir_all(parent)?;
                 }
                 fs::write(&file, rules::upsert_block(text.as_deref(), &block))
                     .with_context(|| format!("Failed to write {file_label}"))?;
@@ -764,18 +764,23 @@ fn prune(
 }
 
 pub fn remove_path(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = fs::symlink_metadata(path).with_context(|| format!("Failed to read {}", path.display()))?;
     if meta.is_dir() {
-        fs::remove_dir_all(path)?;
+        fs::remove_dir_all(path)
     } else {
-        fs::remove_file(path)?;
+        fs::remove_file(path)
     }
-    Ok(())
+    .with_context(|| format!("Failed to remove {}", path.display()))
+}
+
+/// `fs::create_dir_all` whose error names the folder.
+fn create_dir_all(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))
 }
 
 fn write_file_clean(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        create_dir_all(parent)?;
     }
     if fs::symlink_metadata(dest).is_ok() {
         remove_path(dest)?;
@@ -789,7 +794,7 @@ fn write_dir_clean(files: &[RenderedFile], dest: &Path) -> Result<()> {
     let parent = dest
         .parent()
         .with_context(|| format!("No parent dir for {}", dest.display()))?;
-    fs::create_dir_all(parent)?;
+    create_dir_all(parent)?;
 
     let name = dest
         .file_name()
@@ -797,17 +802,17 @@ fn write_dir_clean(files: &[RenderedFile], dest: &Path) -> Result<()> {
         .unwrap_or_else(|| "skill".to_string());
     let staging = parent.join(format!(".librarian-tmp-{name}-{}", std::process::id()));
     if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+        remove_path(&staging)?;
     }
-    fs::create_dir_all(&staging)?;
+    create_dir_all(&staging)?;
 
     let result: Result<()> = (|| {
         for file in files {
             let out = staging.join(&file.rel);
             if let Some(p) = out.parent() {
-                fs::create_dir_all(p)?;
+                create_dir_all(p)?;
             }
-            fs::write(&out, &file.bytes)?;
+            fs::write(&out, &file.bytes).with_context(|| format!("Failed to write {}", out.display()))?;
             set_mode(&out, file.mode)?;
         }
         Ok(())
@@ -847,7 +852,8 @@ fn write_dir_clean(files: &[RenderedFile], dest: &Path) -> Result<()> {
 fn set_mode(path: &Path, mode: Option<u32>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(mode) = mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("Failed to set permissions on {}", path.display()))?;
     }
     Ok(())
 }

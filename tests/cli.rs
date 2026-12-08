@@ -316,3 +316,91 @@ fn claude_settings_json_without_apply_writes_nothing() {
         && e["value"].as_str().unwrap().ends_with("librarian")));
     assert!(!h.join(".claude/settings.json").exists());
 }
+
+/// Makes `path` (recursively) read-only until dropped, so the temp folder can still be deleted
+/// when an assertion fails.
+#[cfg(unix)]
+struct ReadOnly(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ReadOnly {
+    fn new(path: &Path) -> Self {
+        Self::chmod(path, "a-w");
+        Self(path.to_path_buf())
+    }
+
+    fn chmod(path: &Path, mode: &str) {
+        let ok = Command::new("chmod").arg("-R").arg(mode).arg(path).status().unwrap().success();
+        assert!(ok, "chmod {mode} {}", path.display());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        Self::chmod(&self.0, "u+w");
+    }
+}
+
+/// A folder librarian may not write (Claude Code's Bash sandbox in real life, a read-only folder
+/// here): the error names it and one hint line points at `claude-settings --apply`.
+#[cfg(unix)]
+#[test]
+fn a_folder_sync_cannot_write_is_named_with_a_sandbox_hint() {
+    const HINT: &str = "hint: if this runs inside Claude Code's sandbox, run `librarian claude-settings --apply` in a terminal";
+    let home = tempdir().unwrap();
+    let h = home.path();
+
+    // chmod does not restrict root, which some CI containers run as.
+    let probe = h.join("probe");
+    fs::create_dir(&probe).unwrap();
+    let restricted = {
+        let _ro = ReadOnly::new(&probe);
+        fs::write(probe.join("x"), "").is_err()
+    };
+    if !restricted {
+        eprintln!("skipped: chmod does not restrict this user");
+        return;
+    }
+
+    let repo = tempdir().unwrap();
+    create_marketplace(repo.path());
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    let repo_arg = repo.path().to_string_lossy().to_string();
+    let (code, out, err) = librarian(h, &["add", &repo_arg, "--name", "tg", "--plugin", "engineering", "--targets", "claude"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let assert_named = |(code, out, err): (i32, String, String), path: &str| {
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(err.contains(path), "names {path}: {err}");
+        assert!(err.trim_end().lines().last().unwrap().starts_with(HINT), "{err}");
+    };
+
+    // A CLI skills folder: the skill must be installed again.
+    let skills = h.join(".claude/skills");
+    fs::remove_dir_all(skills.join("grilling")).unwrap();
+    {
+        let _ro = ReadOnly::new(&skills);
+        assert_named(librarian(h, &["sync"]), &format!("Failed to create {}", skills.display()));
+    }
+
+    // The data dir: the source must be cloned again.
+    let sources = h.join(".local/share/librarian/sources");
+    fs::remove_dir_all(sources.join("tg")).unwrap();
+    {
+        let _ro = ReadOnly::new(&sources);
+        assert_named(librarian(h, &["sync"]), &sources.join("tg").display().to_string());
+    }
+
+    // The clone's .git: git names `.git/...` relative to the clone, so the error names the clone.
+    assert_eq!(librarian(h, &["sync"]).0, 0);
+    {
+        let _ro = ReadOnly::new(&sources.join("tg/.git"));
+        assert_named(librarian(h, &["update"]), &format!("failed in {}", sources.join("tg").display()));
+    }
+
+    // Unrelated errors get no hint.
+    let (code, _, err) = librarian(h, &["update", "nope"]);
+    assert_eq!(code, 1);
+    assert!(!err.contains("hint:"), "{err}");
+    assert_eq!(librarian(h, &["sync"]).0, 0, "permissions restored");
+}

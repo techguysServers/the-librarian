@@ -57,7 +57,7 @@ impl MachineState {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
         }
         let body =
             serde_json::to_string_pretty(self).context("Failed to serialize state.json")?;

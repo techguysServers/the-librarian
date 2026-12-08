@@ -599,3 +599,54 @@ pub fn print_claude_settings(report: &crate::claude_settings::Report) {
         println!("\nRestart Claude Code (or open /hooks) to pick up the changes.");
     }
 }
+
+/// Printed after an error that `is_permission_error` recognizes.
+pub const PERMISSION_HINT: &str = "if this runs inside Claude Code's sandbox, run `librarian claude-settings --apply` in a terminal; otherwise check the permissions of the path above";
+
+/// Whether the OS refused access somewhere in the error chain (EPERM, EACCES), either as an I/O
+/// error or in git's stderr. Claude Code's Bash sandbox produces exactly these when librarian
+/// writes outside the folders it allows.
+pub fn is_permission_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            || mentions_permission_denied(&cause.to_string())
+    })
+}
+
+fn mentions_permission_denied(text: &str) -> bool {
+    const DENIED: &str = "Permission denied";
+    text.contains("Operation not permitted")
+        || text.match_indices(DENIED).any(|(i, _)| {
+            // ssh's "Permission denied (publickey)." is a failed login, not a file.
+            let rest = &text[i + DENIED.len()..];
+            !rest.starts_with(" (") || rest.starts_with(" (os error")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context, anyhow};
+
+    #[test]
+    fn recognizes_permission_errors_but_not_ssh_logins() {
+        let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let wrapped = Err::<(), _>(io).context("Failed to create /x").unwrap_err();
+        assert!(is_permission_error(&wrapped));
+
+        for git in [
+            "`git fetch` failed in /d: error: cannot open '.git/FETCH_HEAD': Permission denied",
+            "`git checkout` failed in /d: fatal: Unable to create '/d/.git/index.lock': Operation not permitted",
+        ] {
+            assert!(is_permission_error(&anyhow!(git).context("Failed to update source 's'")), "{git}");
+        }
+
+        assert!(!is_permission_error(&anyhow!(
+            "`git clone` failed: git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."
+        )));
+        let other = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_permission_error(&anyhow::Error::from(other).context("Failed to read /x")));
+    }
+}

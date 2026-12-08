@@ -170,7 +170,8 @@ fn collect_dir_artifacts(
         }
     } else if base_dir.join("SKILL.md").is_file() {
         let skill_md = base_dir.join("SKILL.md");
-        let content = fs::read_to_string(&skill_md)?;
+        let content = fs::read_to_string(&skill_md)
+            .with_context(|| format!("Failed to read {}", skill_md.display()))?;
         let parsed = parse_markdown(&content);
         let name = parsed
             .frontmatter
