@@ -1,0 +1,29 @@
+# Keeps a "chore(main): release X.Y.Z" pull request up to date from conventional commits on
+# main. Merging it tags vX.Y.Z and creates the GitHub Release, then starts release.yml, where
+# dist builds the binaries and installers and uploads them to that release.
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # A tag created with GITHUB_TOKEN does not trigger workflows, but workflow_dispatch does.
+      - if: ${{ steps.release.outputs.release_created }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
