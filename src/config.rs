@@ -370,6 +370,10 @@ where
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.
 pub const LOCAL_COMMIT: &str = "local";
 
+/// Name of the built-in source holding the `librarian` skill (see `builtin.rs`). Reserved: it is
+/// never written to `librarian.toml` or `librarian.lock`.
+pub const BUILTIN_SOURCE: &str = "librarian";
+
 impl SourceConfig {
     pub fn is_local(&self) -> bool {
         self.path.is_some()
@@ -417,12 +421,15 @@ impl Config {
 
     /// Write the config, editing the existing file in place: comments, formatting and keys the
     /// Librarian does not know are kept, and a file that already says the same is not touched.
+    /// The built-in `librarian` source is never written (an old entry for it is removed).
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
+        let mut cfg = self.clone();
+        cfg.sources.retain(|s| s.name != BUILTIN_SOURCE);
+        cfg.validate()?;
         let existing = fs::read_to_string(path).ok();
-        let body = match existing.as_deref().and_then(|raw| self.render_into(raw)) {
+        let body = match existing.as_deref().and_then(|raw| cfg.render_into(raw)) {
             Some(body) => body,
-            None => toml::to_string_pretty(self).context("Failed to serialize librarian.toml")?,
+            None => toml::to_string_pretty(&cfg).context("Failed to serialize librarian.toml")?,
         };
         if existing.as_deref() == Some(body.as_str()) {
             return Ok(());
@@ -443,6 +450,15 @@ impl Config {
             return Some(raw.to_string());
         }
         let mut doc: toml_edit::DocumentMut = raw.parse().ok()?;
+        // Comments after the last table (the starter's commented-out examples) stay above the
+        // first `[[sources]]` table this adds, instead of ending up below it.
+        let trailing = if doc.get("sources").is_none() && !self.sources.is_empty() {
+            let t = doc.trailing().as_str().unwrap_or_default().to_string();
+            doc.set_trailing("");
+            t
+        } else {
+            String::new()
+        };
         let root = doc.as_table_mut();
 
         let version = toml_edit::value(i64::from(self.version));
@@ -491,6 +507,11 @@ impl Config {
                 Some(i) => reconcile(aot.get_mut(i)?, src)?,
                 None => aot.push(fresh_table(src)?),
             }
+        }
+        if !trailing.is_empty()
+            && let Some(first) = aot.get_mut(0)
+        {
+            first.decor_mut().set_prefix(format!("{trailing}\n"));
         }
         if aot.is_empty() {
             root.remove("sources");
@@ -559,13 +580,11 @@ targets = ["claude", "cursor", "codex", "gemini"]
 # name = "personal"
 # path = "personal"
 
-# Example: TechGuys marketplace (omit "claude" if Claude Code manages it via native plugin)
+# Example: a marketplace repo, two of its plugins (`librarian add` writes this for you)
 # [[sources]]
-# name = "techguys"
-# repo = "https://github.com/techguysServers/skills.git"
-# plugins = ["engineering", "project-management"]
-# targets = ["cursor", "codex", "gemini"]
-# commands = true
+# name = "anthropic"
+# repo = "https://github.com/anthropics/skills.git"
+# plugins = ["example-skills", "document-skills"]
 "#
 }
 

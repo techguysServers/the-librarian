@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use the_librarian::changes::compare_locks;
 use the_librarian::cli::{Cli, Commands, WorktreeAction};
 use the_librarian::config::{
-    ArtifactKind, Config, SourceConfig, Target, infer_source_name, normalize_repo_url, starter_toml,
+    ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, infer_source_name, normalize_repo_url, starter_toml,
 };
 use the_librarian::doctor::{Severity, run_doctor};
 use the_librarian::frontmatter::parse_markdown;
@@ -21,7 +21,7 @@ use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
 use the_librarian::status::RemoteCheck;
 use the_librarian::sync::{SyncOptions, SyncReport};
-use the_librarian::{claude_settings, explain, git, output, scaffold, stats, status, sync, worktree};
+use the_librarian::{builtin, claude_settings, explain, git, output, scaffold, stats, status, sync, worktree};
 
 fn main() -> ExitCode {
     match run() {
@@ -97,8 +97,9 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
 }
 
 fn load_config(paths: &LibrarianPaths) -> Result<Config> {
-    let config = Config::load(&paths.config_file())?;
+    let mut config = Config::load(&paths.config_file())?;
     warn_unknown_keys(paths);
+    add_builtin_source(paths, &mut config)?;
     Ok(config)
 }
 
@@ -117,44 +118,58 @@ fn load_config_or_default(paths: &LibrarianPaths) -> Result<Config> {
     if paths.config_file().exists() {
         load_config(paths)
     } else {
-        Ok(Config::default())
+        let mut config = Config::default();
+        add_builtin_source(paths, &mut config)?;
+        Ok(config)
     }
 }
 
-/// The clone `librarian` was built from (`cargo install --path .`), which holds the
-/// `librarian` skill. None when the binary was built elsewhere or the clone moved.
-fn librarian_clone() -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    dir.join("skills/librarian/SKILL.md").is_file().then_some(dir)
+/// Add the built-in `librarian` source (the skill this binary carries) to the in-memory config.
+/// An old `[[sources]]` entry named `librarian` pointing at a clone is dropped here and removed
+/// from the file by the next command that writes it; a git source with that name is refused.
+fn add_builtin_source(paths: &LibrarianPaths, config: &mut Config) -> Result<()> {
+    if let Some(i) = config.sources.iter().position(|s| s.name == BUILTIN_SOURCE) {
+        if !config.sources[i].is_local() {
+            bail!(
+                "The source name `{BUILTIN_SOURCE}` is reserved for the built-in librarian skill; rename that source in {}",
+                paths.config_file().display()
+            );
+        }
+        config.sources.remove(i);
+    }
+    match builtin::materialize(paths) {
+        Ok(()) => config.sources.push(builtin::source(paths)),
+        Err(e) => eprintln!("{} could not write the built-in `librarian` skill: {e:#}", "warn:".yellow().bold()),
+    }
+    Ok(())
+}
+
+/// The lockfile, plus the built-in source's entry (which is never written to it).
+fn load_lock(paths: &LibrarianPaths) -> Result<Lockfile> {
+    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    builtin::add_to_lock(paths, &mut lock)?;
+    Ok(lock)
+}
+
+/// Remove an old `librarian` source entry (from before the skill was built in) from
+/// librarian.toml. Run by the commands that change files: init, sync, update.
+fn remove_legacy_librarian_source(paths: &LibrarianPaths) -> Result<()> {
+    let Ok(raw) = Config::load(&paths.config_file()) else {
+        return Ok(());
+    };
+    if raw.sources.iter().any(|s| s.name == BUILTIN_SOURCE && s.is_local()) {
+        raw.save(&paths.config_file())?; // save never writes the built-in source
+        eprintln!(
+            "Removed the `{BUILTIN_SOURCE}` source from librarian.toml: the librarian skill now comes with the binary."
+        );
+    }
+    Ok(())
 }
 
 fn dir_is_empty(dir: &Path) -> bool {
     fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(true)
 }
 
-/// The `librarian` source points at the clone on the machine that wrote librarian.toml. On
-/// another machine (other user name, Windows vs macOS) point it at this machine's clone.
-fn point_librarian_source_at_this_clone(paths: &LibrarianPaths) -> Result<()> {
-    let mut config = load_config(paths)?;
-    let Some(src) = config.sources.iter_mut().find(|s| s.name == "librarian" && s.is_local()) else {
-        return Ok(());
-    };
-    if paths.resolve_user_path(src.path.as_deref().unwrap_or_default()).is_dir() {
-        return Ok(());
-    }
-    match librarian_clone() {
-        Some(clone) => {
-            src.path = Some(clone.to_string_lossy().into_owned());
-            config.save(&paths.config_file())?;
-            println!("Pointed the `librarian` skill source at this machine's clone: {}", clone.display());
-        }
-        None => eprintln!(
-            "{} the `librarian` source path does not exist on this machine; fix `path` in librarian.toml or remove that source.",
-            "warn:".yellow().bold()
-        ),
-    }
-    Ok(())
-}
 
 fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: bool) -> Result<ExitCode> {
     let config_path = paths.config_file();
@@ -168,7 +183,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
         git::clone(url, dir)?;
         if config_path.exists() {
             println!("Cloned your config from {url} into {}", dir.display());
-            point_librarian_source_at_this_clone(paths)?;
+            remove_legacy_librarian_source(paths)?;
             return cmd_sync(paths, None, SyncOptions::default(), false);
         }
         println!("Cloned {url} (no librarian.toml in it yet); setting it up.");
@@ -183,16 +198,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
     }
     fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     if fresh {
-        let mut body = starter_toml().to_string();
-        if let Some(clone) = librarian_clone() {
-            let path = toml::Value::String(clone.to_string_lossy().into_owned());
-            body.push_str(&format!(
-                "\n# The `librarian` skill from your clone of the-librarian: teaches agents these commands.\n\
-                 # `git pull` in the clone, then `librarian sync`, updates it.\n\
-                 [[sources]]\nname = \"librarian\"\npath = {path}\nskills = [\"librarian\"]\n"
-            ));
-        }
-        fs::write(&config_path, body).with_context(|| format!("Failed to write {}", config_path.display()))?;
+        fs::write(&config_path, starter_toml()).with_context(|| format!("Failed to write {}", config_path.display()))?;
         println!("Created {}", config_path.display());
     }
 
@@ -217,9 +223,9 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
     }
 
     let mut code = ExitCode::SUCCESS;
-    if fresh && load_config(paths)?.sources.iter().any(|s| s.name == "librarian") {
+    if fresh {
         let config = load_config(paths)?;
-        let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+        let mut lock = load_lock(paths)?;
         let mut state = MachineState::load_or_default(&paths.state_file())?;
         let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, SyncOptions::default())?;
         lock.save(&paths.lock_file())?;
@@ -229,7 +235,7 @@ fn cmd_init(paths: &LibrarianPaths, force: bool, remote: Option<&str>, no_git: b
     }
 
     println!("\nNext:");
-    println!("  librarian add techguysServers/skills --name techguys --plugin engineering   # team skills (any repo works, --skill picks single ones)");
+    println!("  librarian add anthropics/skills --name anthropic --plugin example-skills   # a marketplace (any repo works, --skill picks single ones)");
     println!("  librarian new skill my-first-skill -d \"What it does and when to use it\"");
     println!("  librarian save                                                             # commit (and push) your config");
     if remote.is_none() {
@@ -263,7 +269,7 @@ fn cmd_status(
 ) -> Result<ExitCode> {
     let remote_mode = resolve_remote_check(remote, remote_ttl)?;
     let config = load_config(paths)?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock = load_lock(paths)?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
 
     let (report, cache_dirty) =
@@ -303,7 +309,7 @@ fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str
     let result = (|| -> Result<Vec<String>> {
         let remote_mode = resolve_remote_check(remote, remote_ttl)?;
         let config = load_config(paths)?;
-        let lock = Lockfile::load_or_default(&paths.lock_file())?;
+        let lock = load_lock(paths)?;
         let mut state = MachineState::load_or_default(&paths.state_file())?;
         let (report, cache_dirty) = status::build_status_with_remote(
             paths,
@@ -356,7 +362,7 @@ fn cmd_save(paths: &LibrarianPaths, message: Option<&str>, no_push: bool, json: 
         );
     }
     let config = load_config(paths)?;
-    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut lock = load_lock(paths)?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
     let opts = SyncOptions::default();
     let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
@@ -441,6 +447,9 @@ fn cmd_sync(
     opts: SyncOptions,
     json: bool,
 ) -> Result<ExitCode> {
+    if !opts.dry_run {
+        remove_legacy_librarian_source(paths)?;
+    }
     let config = load_config(paths)?;
     let filter = match &update {
         Some(names) => {
@@ -449,7 +458,7 @@ fn cmd_sync(
         }
         None => None,
     };
-    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut lock = load_lock(paths)?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
     let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, filter.as_ref(), opts)?;
     report.claude_settings = claude_settings::nudge(paths, &config);
@@ -532,7 +541,7 @@ fn sync_exit_code(report: Option<&SyncReport>) -> ExitCode {
 fn cmd_diff(paths: &LibrarianPaths, sources: Vec<String>, patch: bool, json: bool) -> Result<ExitCode> {
     let config = load_config(paths)?;
     check_source_names(&config, &sources)?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock = load_lock(paths)?;
     let filter: BTreeSet<String> = sources.into_iter().collect();
 
     let mut preview = lock.clone();
@@ -612,11 +621,14 @@ fn build_source(
 }
 
 fn cmd_add(paths: &LibrarianPaths, source: SourceConfig, opts: SyncOptions, json: bool) -> Result<ExitCode> {
+    if source.name == BUILTIN_SOURCE {
+        bail!("The source name `{BUILTIN_SOURCE}` is reserved for the built-in librarian skill; pass --name <other>");
+    }
     let mut config = load_config_or_default(paths)?;
     let name = source.name.clone();
     sync::add_source_to_config(&mut config, source)?;
 
-    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut lock = load_lock(paths)?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
     let filter = BTreeSet::from([name]);
     let report = resolve_and_sync(paths, &config, &mut lock, &mut state, Some(&filter), opts)?;
@@ -624,11 +636,14 @@ fn cmd_add(paths: &LibrarianPaths, source: SourceConfig, opts: SyncOptions, json
 }
 
 fn cmd_remove(paths: &LibrarianPaths, name: &str, opts: SyncOptions, json: bool) -> Result<ExitCode> {
+    if name == BUILTIN_SOURCE {
+        bail!("The `{BUILTIN_SOURCE}` skill comes with the binary and cannot be removed; leave a CLI out of `[defaults] targets` to skip it there");
+    }
     let mut config = load_config(paths)?;
     if !sync::remove_source_from_config(&mut config, name) {
         bail!("Source '{}' not found in {}", name, paths.config_file().display());
     }
-    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut lock = load_lock(paths)?;
     lock.sources.remove(name);
     let mut state = MachineState::load_or_default(&paths.state_file())?;
     let report = sync::run_sync(paths, &config, &lock, &mut state, opts)?;
@@ -664,7 +679,7 @@ fn cmd_new(
     let mut config = load_config_or_default(paths)?;
     scaffold::validate_name(name)?;
     // Fail before writing anything when another source already provides this name.
-    let lock_now = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock_now = load_lock(paths)?;
     if let Some((other, _)) = lock_now.sources.iter().find(|(src, l)| {
         src.as_str() != source && l.artifacts.iter().any(|a| a.kind == kind && a.name == name)
     }) {
@@ -688,7 +703,7 @@ fn cmd_new(
         .unwrap_or_default();
 
     let report = if sync_now {
-        let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+        let mut lock = load_lock(paths)?;
         let mut state = MachineState::load_or_default(&paths.state_file())?;
         let opts = SyncOptions::default();
         let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
@@ -790,7 +805,7 @@ fn cmd_adopt(
         scaffold::copy_into_source(&i.candidate, &dir, &i.name)?;
     }
     config.save(&paths.config_file())?;
-    let mut lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut lock = load_lock(paths)?;
     let report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, opts)?;
     lock.save(&paths.lock_file())?;
     state.save(&paths.state_file())?;
@@ -815,8 +830,9 @@ fn cmd_adopt(
 
 fn cmd_doctor(paths: &LibrarianPaths, remote: bool, strict: bool, json: bool) -> Result<ExitCode> {
     // Not load_config: doctor reports unknown keys as findings, not as stderr warnings.
-    let config = Config::load(&paths.config_file())?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let mut config = Config::load(&paths.config_file())?;
+    add_builtin_source(paths, &mut config)?;
+    let lock = load_lock(paths)?;
     let state = MachineState::load_or_default(&paths.state_file())?;
     let report = run_doctor(paths, &config, &lock, &state, remote)?;
     if json {
@@ -830,7 +846,7 @@ fn cmd_doctor(paths: &LibrarianPaths, remote: bool, strict: bool, json: bool) ->
 
 fn cmd_explain(paths: &LibrarianPaths, name: &str, days: u32, json: bool) -> Result<ExitCode> {
     let config = load_config_or_default(paths)?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock = load_lock(paths)?;
     let state = MachineState::load_or_default(&paths.state_file())?;
     let e = explain::explain(paths, &config, &lock, &state, name, days)?;
     if json {
@@ -852,7 +868,7 @@ fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, json: bool) -> Resul
 }
 
 fn cmd_stats(paths: &LibrarianPaths, days: u32, json: bool) -> Result<ExitCode> {
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock = load_lock(paths)?;
     let report = stats::build_stats(paths, &lock, days)?;
     if json {
         print_json(&report)?;
@@ -865,7 +881,7 @@ fn cmd_stats(paths: &LibrarianPaths, days: u32, json: bool) -> Result<ExitCode> 
 /// Rules for one CLI as plain text (for CLIs where they must be pasted into settings).
 fn cmd_rules(paths: &LibrarianPaths, target: Target) -> Result<ExitCode> {
     let config = load_config(paths)?;
-    let lock = Lockfile::load_or_default(&paths.lock_file())?;
+    let lock = load_lock(paths)?;
     let ctx = RefContext::from_lock(&lock);
     let mut sections = Vec::new();
     for src in &config.sources {
@@ -905,7 +921,7 @@ fn cmd_worktree(paths: &LibrarianPaths, action: WorktreeAction) -> Result<ExitCo
             path,
             json,
         } => {
-            let lock = Lockfile::load_or_default(&paths.lock_file())?;
+            let lock = load_lock(paths)?;
             let created = worktree::add_worktree(
                 paths,
                 &config,
