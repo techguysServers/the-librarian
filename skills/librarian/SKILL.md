@@ -2,7 +2,7 @@
 name: librarian
 description: Create, copy, test and save the user's own AI skills, slash commands and rules, and inspect what is installed across Claude Code, Cursor, Codex and Gemini CLI, with the `librarian` CLI. Use when the user wants to make or change a skill, command or rule, copy a team skill to customize it, save or back up their skills, asks which skills they have, why one is not loading, what changed upstream, or what skills cost in context.
 metadata:
-  version: 1.2.0 # x-release-please-version
+  version: 1.3.0 # x-release-please-version
 ---
 
 # The Librarian
