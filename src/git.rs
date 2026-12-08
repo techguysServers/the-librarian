@@ -21,10 +21,33 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!("`git {}` failed{place}: {}", args.join(" "), detail);
+        bail!("`git {}` failed{place}: {}", redact_credentials(&args.join(" ")), redact_credentials(&detail));
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `text` with the user/password part of every `scheme://user:token@host` URL replaced by `***`,
+/// so a token in a remote URL never reaches the terminal or an agent's context.
+pub fn redact_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let host_end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(tail.len());
+        match tail[..host_end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Run git in `dir` (no terminal prompts) and return its trimmed stdout.
@@ -329,6 +352,16 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_credentials_in_urls() {
+        assert_eq!(
+            redact_credentials("clone https://x-access-token:ghp_abc@github.com/o/r.git into 'https://u@h/x'"),
+            "clone https://***@github.com/o/r.git into 'https://***@h/x'"
+        );
+        assert_eq!(redact_credentials("git@github.com:o/r.git and https://github.com/o/r"), "git@github.com:o/r.git and https://github.com/o/r");
+        assert_eq!(redact_credentials("https://github.com/a@b"), "https://github.com/a@b");
+    }
 
     #[test]
     fn parses_worktree_porcelain() {

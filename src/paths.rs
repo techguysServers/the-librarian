@@ -69,7 +69,9 @@ impl LibrarianPaths {
         // use it because `dirs::home_dir()` ignores $HOME on Windows.
         let home_dir = match dir_from_env("LIBRARIAN_HOME")? {
             Some(dir) => dir,
-            None => dirs::home_dir().context("Could not determine home directory")?,
+            None => dirs::home_dir().context(
+                "Could not determine the home folder ($HOME is unset); set LIBRARIAN_HOME to a writable folder",
+            )?,
         };
         let config_dir = dir_from_env("LIBRARIAN_CONFIG_DIR")?
             .unwrap_or_else(|| home_dir.join(".config").join("librarian"));
