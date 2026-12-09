@@ -36,7 +36,7 @@ The installer puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on 
 that folder to your PATH; open a new terminal if `librarian` is not found. To update, run the same
 command again, then `librarian sync` (it also updates the `librarian` skill). Each release lists
 its binaries on the [releases page](https://github.com/techguysServers/the-librarian/releases),
-with checksums (see [SECURITY.md](SECURITY.md)).
+with checksums and a build attestation (see [SECURITY.md](SECURITY.md)).
 
 From source instead (Rust 1.85 or newer): `cargo install --git https://github.com/techguysServers/the-librarian`.
 
