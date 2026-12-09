@@ -235,7 +235,7 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | Key | Adds | Why |
 |---|---|---|
 | `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale |
-| `hooks.Stop` | `librarian usage hook`, **only when a usage token is found** (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
+| `hooks.Stop` | `librarian usage hook \|\| true`, **only when a usage token is found** (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
@@ -305,12 +305,12 @@ librarian usage status           # is it working?
 
 | Command | What it does |
 |---|---|
-| `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days |
+| `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you on macOS and Linux), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days |
 | `librarian usage disconnect [--json]` | Deletes the token and machine files and removes only the `librarian usage hook` Stop hook |
 | `librarian usage push [--since 7d] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since Milestone last accepted them (full running totals, so sending twice changes nothing). `--dry-run` prints the payload and sends nothing (no token needed). Exits 1 when sending fails; failed sessions go again next time |
-| `librarian usage hook` | The Stop hook: starts `usage push --session <id>` in the background and returns at once. Prints nothing and always exits 0 (bad input, no token, server down) |
+| `librarian usage hook` | The Stop hook (installed as `librarian usage hook \|\| true`, so an older or broken `librarian` can never keep Claude from stopping): starts `usage push --since 7d` in the background and returns at once. Prints nothing and always exits 0 (bad input, no token, server down) |
 | `librarian usage status [--check] [--json]` | Health checks (contacts Milestone): `usage.endpoint` (reachable, and where the URL came from), `usage.token` (missing, rejected, expires within 14 days), `usage.identity` (user, team, token name and scope), `usage.version` (Milestone answered 426: update librarian), `usage.hook` (token but no Stop hook), `usage.backlog` (sessions changed over an hour ago and not accepted, with the last error), `usage.repos` (repos no Milestone project lists), `usage.environment` (host name, latest entrypoint, cloud or not). `--check` exits 1 on a failure |
-| `librarian usage show [--since 7d] [--by day\|repo\|env\|model\|session] [--json]` | Local totals from the transcripts: sessions, requests, input, output, cache write, cache read, total tokens and turns. No network, no token |
+| `librarian usage show [--since 7d] [--by day\|repo\|env\|model\|session] [--json]` | Local totals of the hours inside `--since` from the transcripts: sessions, requests, input, output, cache write, cache read, total tokens and turns. No network, no token |
 
 `doctor` runs the offline checks (`--remote` adds the network ones). Without a token it adds only
 one note, `usage: not connected`, and only when Claude Code is in use here.

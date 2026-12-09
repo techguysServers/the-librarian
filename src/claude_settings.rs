@@ -42,6 +42,10 @@ pub const HOOK_COMMAND: &str = "librarian status --warn";
 /// The Stop hook of usage reporting, wanted only when a usage token is found. Any Stop hook whose
 /// command contains this counts as present.
 pub const USAGE_HOOK_COMMAND: &str = "librarian usage hook";
+/// What the Stop hook runs. `|| true`: a Stop hook that exits 2 makes Claude Code keep going
+/// instead of stopping, and a `librarian` older than `usage` (or broken) exits 2 on any unknown
+/// subcommand. In cmd.exe or PowerShell `true` is unknown, which still gives a non-blocking 1.
+pub const USAGE_HOOK_LINE: &str = "librarian usage hook || true";
 pub const EXCLUDED_COMMAND: &str = "librarian *";
 
 /// Commands that only read, plus the everyday ones that write only librarian's own folders and
@@ -120,7 +124,7 @@ pub fn usage_hook_status(paths: &LibrarianPaths) -> UsageHook {
 pub fn wanted(data_dir: &str, config_dir: &str, usage_hook: bool) -> Vec<Entry> {
     let mut out = vec![Entry { key: "hooks.SessionStart", value: HOOK_COMMAND.into() }];
     if usage_hook {
-        out.push(Entry { key: "hooks.Stop", value: USAGE_HOOK_COMMAND.into() });
+        out.push(Entry { key: "hooks.Stop", value: USAGE_HOOK_LINE.into() });
     }
     out.extend([
         Entry { key: "sandbox.excludedCommands", value: EXCLUDED_COMMAND.into() },
@@ -161,9 +165,9 @@ pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str, usage_hook: boo
     let (mut added, mut present) = (Vec::new(), Vec::new());
     for entry in wanted(data_dir, config_dir, usage_hook) {
         let is_new = if entry.key == "hooks.SessionStart" {
-            add_hook(root, "SessionStart", HOOK_COMMAND)?
+            add_hook(root, "SessionStart", HOOK_COMMAND, HOOK_COMMAND)?
         } else if entry.key == "hooks.Stop" {
-            add_hook(root, "Stop", USAGE_HOOK_COMMAND)?
+            add_hook(root, "Stop", USAGE_HOOK_COMMAND, USAGE_HOOK_LINE)?
         } else {
             let path: Vec<&str> = entry.key.split('.').collect();
             let list = array_at(root, &path)?;
@@ -180,11 +184,13 @@ pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str, usage_hook: boo
 }
 
 /// Add a command hook for `event` unless one whose command contains `command` is there.
-fn add_hook(root: &mut Value, event: &str, command: &str) -> Result<bool> {
+/// Add a command hook running `command` unless a hook of `event` already has `present` in its
+/// command.
+fn add_hook(root: &mut Value, event: &str, present: &str, command: &str) -> Result<bool> {
     let list = array_at(root, &["hooks", event])?;
     let has = list.iter().any(|group| {
         group["hooks"].as_array().is_some_and(|hooks| {
-            hooks.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(command)))
+            hooks.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(present)))
         })
     });
     if !has {
@@ -298,7 +304,7 @@ pub fn add_usage_hook(paths: &LibrarianPaths) -> Result<HookEdit> {
     let existing = read_settings(&file)?;
     let created = existing.is_none();
     let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
-    let changed = add_hook(&mut root, "Stop", USAGE_HOOK_COMMAND)
+    let changed = add_hook(&mut root, "Stop", USAGE_HOOK_COMMAND, USAGE_HOOK_LINE)
         .with_context(|| format!("Cannot add the Stop hook to {} (nothing was written)", file.display()))?;
     let backup = if changed { write_settings(&file, &root, created)? } else { None };
     Ok(HookEdit { settings_file: file, changed, backup })
@@ -823,8 +829,8 @@ mod tests {
         assert_eq!((wanted_keys(false), wanted_keys(true)), (0, 1));
         let mut root = serde_json::json!({});
         let (added, _) = merge(&mut root, "d", "c", true).unwrap();
-        assert!(added.iter().any(|e| e.value == USAGE_HOOK_COMMAND));
-        assert_eq!(root["hooks"]["Stop"][0]["hooks"][0]["command"], USAGE_HOOK_COMMAND);
+        assert!(added.iter().any(|e| e.value == USAGE_HOOK_LINE));
+        assert_eq!(root["hooks"]["Stop"][0]["hooks"][0]["command"], USAGE_HOOK_LINE);
         let hook = UsageHook { wanted: false, reason: "no usage token (librarian usage connect)".into() };
         assert_eq!(hook.line(), "Stop hook (usage reporting): not wanted, no usage token (librarian usage connect)");
     }

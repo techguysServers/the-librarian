@@ -377,7 +377,8 @@ pub enum UsageAction {
     /// Local token totals from Claude Code transcripts (no network, no token needed).
     /// Sessions excluded by `[usage] exclude` are left out
     Show {
-        /// Window (e.g. `7d`, `24h`)
+        /// Window (e.g. `7d`, `24h`): only the hours inside it are counted, even for sessions that
+        /// started earlier (Milestone stores whole sessions)
         #[arg(long, value_name = "DURATION", default_value = "7d")]
         since: String,
         /// Group rows by day (local time), repo, environment (entrypoint), model or session

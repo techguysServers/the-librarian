@@ -531,7 +531,7 @@ pub struct PushReport {
 #[derive(Default)]
 struct StateChanges {
     checked: Vec<String>,
-    accepted: Vec<(String, String)>,
+    accepted: Vec<(String, String, Option<String>)>,
     errored: Vec<(String, String)>,
     unmatched: Option<Vec<String>>,
     last_error: Option<Option<String>>,
@@ -547,9 +547,12 @@ impl StateChanges {
             e.checked_at = Some(scan_start);
             e.error = None;
         }
-        for (id, hash) in self.accepted {
+        for (id, hash, repo) in self.accepted {
             let e = s.sessions.entry(id).or_default();
             e.hash = Some(hash);
+            if repo.is_some() {
+                e.repo = repo;
+            }
             e.accepted_at = Some(now);
             e.checked_at = Some(scan_start);
             e.error = None;
@@ -624,7 +627,8 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
     let mut repos = RepoResolver::default();
     let mut to_send = Vec::new();
     for d in &sessions {
-        let repo = repos.repo(d.cwd.as_deref());
+        // A folder deleted since (a worktree) keeps the repo Milestone already has.
+        let repo = repos.repo(d.cwd.as_deref()).or_else(|| st.sessions.get(&d.id).and_then(|s| s.repo.clone()));
         if is_excluded(repo.as_deref(), &setup.config.exclude) {
             report.excluded += 1;
             changes.checked.push(d.id.clone());
@@ -680,7 +684,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
                 any_accepted = true;
                 report.accepted += batch.len();
                 for (p, hash) in batch {
-                    changes.accepted.push((p.session_id, hash));
+                    changes.accepted.push((p.session_id, hash, p.repo));
                 }
                 if let Some(list) = resp.body.get("unmatched_repos").and_then(Value::as_array) {
                     unmatched.extend(list.iter().filter_map(Value::as_str).map(str::to_string));

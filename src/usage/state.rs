@@ -264,6 +264,9 @@ pub struct SessionState {
     pub checked_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The repo of the last accepted payload, used when the session's folder is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// Sessions not checked for this long are dropped from the state file.

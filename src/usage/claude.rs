@@ -70,6 +70,10 @@ struct Line {
     is_meta: Option<bool>,
     #[serde(rename = "isCompactSummary")]
     is_compact_summary: Option<bool>,
+    /// Set on lines a resumed or forked session copied from the session it came from. The
+    /// original session still has them, so counting them again would count them twice.
+    #[serde(rename = "forkedFrom")]
+    forked_from: Option<serde::de::IgnoredAny>,
     message: Option<Message>,
 }
 
@@ -176,7 +180,7 @@ pub fn read_file(file: &TranscriptFile, agg: &mut Aggregator, only: Option<&BTre
         }
         let Ok(line) = serde_json::from_str::<Line>(&raw) else { continue };
         let kind = line.kind.as_deref().unwrap_or_default();
-        if kind != "user" && kind != "assistant" {
+        if (kind != "user" && kind != "assistant") || line.forked_from.is_some() {
             continue;
         }
         let session = line.session_id.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| file.session.clone());
@@ -233,6 +237,44 @@ mod tests {
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}}"#)));
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":"<task-notification>x"}}"#)));
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#)));
+    }
+
+    #[test]
+    fn lines_copied_by_a_resume_or_fork_are_not_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = r#""message":{"model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":1}}"#;
+        let write = |name: &str, body: String| {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            fs::write(&path, body).unwrap();
+            TranscriptFile { path, session: name.into(), subagent: false, modified: None }
+        };
+        let original = write(
+            "a",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"a\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"message\":{{\"content\":\"hi\"}}}}\n\
+                 {{\"type\":\"assistant\",\"sessionId\":\"a\",\"timestamp\":\"2026-12-01T10:00:05Z\",\"requestId\":\"req_1\",{usage}}}\n"
+            ),
+        );
+        let fork = write(
+            "b",
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"b\",\"forkedFrom\":{{\"sessionId\":\"a\"}},\"timestamp\":\"2026-12-01T10:00:00Z\",\"message\":{{\"content\":\"hi\"}}}}\n\
+                 {{\"type\":\"assistant\",\"sessionId\":\"b\",\"forkedFrom\":{{\"sessionId\":\"a\"}},\"timestamp\":\"2026-12-01T10:00:05Z\",\"requestId\":\"req_1\",{usage}}}\n\
+                 {{\"type\":\"assistant\",\"sessionId\":\"b\",\"timestamp\":\"2026-12-02T09:00:00Z\",\"requestId\":\"req_2\",{usage}}}\n"
+            ),
+        );
+        let mut agg = Aggregator::new();
+        read_file(&original, &mut agg, None);
+        read_file(&fork, &mut agg, None);
+        let sessions = agg.finish();
+        let input = |id: &str| -> u64 {
+            sessions.iter().find(|s| s.id == id).unwrap().usage.iter().map(|b| b.tokens.input).sum()
+        };
+        assert_eq!(input("a"), 100);
+        assert_eq!(input("b"), 100, "only the fork's own request counts");
+        let b = sessions.iter().find(|s| s.id == "b").unwrap();
+        assert_eq!(b.started_at.to_rfc3339(), "2026-12-02T09:00:00+00:00");
+        assert!(b.activity.iter().all(|a| a.turns == 0));
     }
 
     #[test]

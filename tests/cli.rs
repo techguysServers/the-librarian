@@ -1128,7 +1128,7 @@ fn usage_endpoint_precedence() {
 }
 
 #[test]
-fn usage_hook_never_fails_and_pushes_its_session() {
+fn usage_hook_never_fails_and_pushes_the_backlog() {
     let home = tempdir().unwrap();
     let h = home.path();
     let fx = usage_fixture(h);
@@ -1156,7 +1156,7 @@ fn usage_hook_never_fails_and_pushes_its_session() {
     let pushes = server.pushes();
     assert_eq!(pushes.len(), 1, "the detached push reached Milestone");
     let ids: Vec<&str> = pushes[0]["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, vec![fx.sid.as_str()], "only the hook's session");
+    assert!(ids.contains(&fx.sid.as_str()) && ids.len() == 2, "every unsent session, not only the hook's: {ids:?}");
     // Let the detached push finish writing its state before the temp folder goes.
     let state = h.join(".local/share/librarian/usage-state.json");
     while !state.exists() && std::time::Instant::now() < deadline {

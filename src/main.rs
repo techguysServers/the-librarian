@@ -1098,7 +1098,8 @@ fn cmd_usage_connect(
         }))?;
     } else {
         println!("{} connected to {} as {}", "ok".green().bold(), setup.endpoint.url, identity.describe());
-        println!("Token saved to {} (readable only by you); this machine reports as '{}'.", token_file.display(), setup.host);
+        let access = if cfg!(unix) { " (readable only by you)" } else { "" };
+        println!("Token saved to {}{access}; this machine reports as '{}'.", token_file.display(), setup.host);
         if hook.changed {
             println!("Added the Stop hook `librarian usage hook` to {}.", hook.settings_file.display());
             if let Some(b) = &hook.backup {
@@ -1194,7 +1195,9 @@ fn cmd_usage_hook() {
         let paths = LibrarianPaths::detect().ok()?;
         usage_state::find_token(&paths)?;
         let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
-        cmd.args(["usage", "push", "--session", &id])
+        // The whole backlog, not only this session: a turn the user interrupted fires no Stop,
+        // and subagents can write after it. Sessions unchanged since their last push are not read.
+        cmd.args(["usage", "push", "--since", "7d"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

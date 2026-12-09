@@ -44,6 +44,9 @@ Never sent: prompts, replies, file paths, tool inputs or outputs.
   `server_tool_use.web_search_requests`.
 - One API request is written as several lines with the same `requestId`. Keep **one usage per
   `requestId`** (the last line seen; fall back to `message.id` when `requestId` is missing).
+- A resumed or forked session starts with a copy of the history it came from, under its own
+  `sessionId`, each copied line marked `forkedFrom`. Skip those lines (usage and turns): the
+  original session still has them (on one Mac, 13% of `requestId`s were copies).
 - `entrypoint` values seen: `cli`, `t3-code`, `claude-desktop`. Claude Code cloud: to be recorded in
   the cloud test (expect `remote`; `CLAUDE_CODE_REMOTE=true` is set there).
 - If `cache_creation` is missing, count `cache_creation_input_tokens` as `cache_write_5m`.
@@ -203,7 +206,7 @@ endpoint = "https://staging.example"      # rarely: a team that points at stagin
 | `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token (stdin, else device code), checks it with `/me`, saves it (in the cloud: prints how to set `LIBRARIAN_USAGE_TOKEN` instead, and saves nothing), adds the Stop hook, backfills 30 days. |
 | `librarian usage disconnect [--json]` | Deletes the token file and the machine file, removes the `librarian usage hook` Stop hook entry. |
 | `librarian usage push [--since <dur>] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since its last accepted push. `--dry-run` prints the payload. Exit 1 when sending fails. |
-| `librarian usage hook` | Stop hook only. Reads the hook JSON on stdin, starts a detached `usage push --session <id>`, exits 0 at once, prints nothing. Exits 0 even on bad input or no token. |
+| `librarian usage hook` | Stop hook only, installed as `librarian usage hook \|\| true` (a Stop hook that exits 2 keeps Claude going, and an older `librarian` exits 2 on an unknown subcommand). Reads the hook JSON on stdin, starts a detached `usage push --since 7d` (the whole backlog: interrupted turns fire no Stop), exits 0 at once, prints nothing. Exits 0 even on bad input or no token. |
 | `librarian usage status [--check] [--json]` | Health checks (below), with network. `--check` exits 1 on a failure. |
 | `librarian usage show [--since <dur>] [--by day\|repo\|env\|model\|session] [--json]` | Local totals from transcripts, no network, no token needed. Default `--since 7d --by day`. |
 
@@ -335,7 +338,7 @@ Milestone: scope enforcement (usage token 403 elsewhere, full token accepted), v
 slow_down, approve once, deny, expire, single use), RLS (member sees self, admin sees team).
 
 Manual, after both merge: one real session each in the CLI, T3 Code, Claude Desktop and Claude Code
-cloud; compare `librarian usage show` with Milestone; record the cloud `entrypoint`; confirm the
+cloud; compare `librarian usage show --by day` with the same days in Milestone (show counts only hours inside `--since`; Milestone holds every hour of each session pushed); record the cloud `entrypoint`; confirm the
 cloud setup script sees `LIBRARIAN_USAGE_TOKEN` (else the Stop hook is added always).
 
 ## Later
