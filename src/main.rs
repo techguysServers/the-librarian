@@ -9,11 +9,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use the_librarian::changes::compare_locks;
-use the_librarian::cli::{Cli, Commands, WorktreeAction};
+use the_librarian::cli::{Cli, Commands, UsageAction, WorktreeAction};
 use the_librarian::config::{
-    ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, infer_source_name, normalize_repo_url, starter_toml,
+    ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, UsageConfig, infer_source_name, normalize_repo_url,
+    starter_toml,
 };
-use the_librarian::doctor::{Severity, run_doctor};
+use the_librarian::doctor::{CheckStatus, Severity, run_doctor, usage_checks};
 use the_librarian::frontmatter::parse_markdown;
 use the_librarian::lock::Lockfile;
 use the_librarian::paths::{LibrarianPaths, canonicalize, looks_like_local_path};
@@ -21,6 +22,8 @@ use the_librarian::refs::{RefContext, rewrite_refs};
 use the_librarian::state::MachineState;
 use the_librarian::status::RemoteCheck;
 use the_librarian::sync::{SyncOptions, SyncReport};
+use the_librarian::usage::state::{self as usage_state, Machine, Token};
+use the_librarian::usage::{self, PushOptions, ShowBy};
 use the_librarian::{builtin, claude_settings, explain, git, output, scaffold, stats, status, sync, worktree};
 
 fn main() -> ExitCode {
@@ -38,6 +41,11 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    // The Stop hook never fails and never prints, whatever the environment.
+    if matches!(cli.command, Commands::Usage { action: UsageAction::Hook }) {
+        cmd_usage_hook();
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = LibrarianPaths::detect()?;
 
     match cli.command {
@@ -88,6 +96,7 @@ fn run() -> Result<ExitCode> {
         Commands::Rules { target } => cmd_rules(&paths, target),
         Commands::ClaudeSettings { apply, json } => cmd_claude_settings(&paths, apply, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
+        Commands::Usage { action } => cmd_usage(&paths, action),
     }
 }
 
@@ -957,6 +966,284 @@ fn cmd_worktree(paths: &LibrarianPaths, action: WorktreeAction) -> Result<ExitCo
                 output::print_worktree_removed(&removed);
             }
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_usage(paths: &LibrarianPaths, action: UsageAction) -> Result<ExitCode> {
+    match action {
+        UsageAction::Connect { token_stdin, endpoint, name, no_backfill, json } => {
+            cmd_usage_connect(paths, token_stdin, endpoint.as_deref(), name.as_deref(), no_backfill, json)
+        }
+        UsageAction::Disconnect { json } => cmd_usage_disconnect(paths, json),
+        UsageAction::Push { since, session, dry_run, json } => cmd_usage_push(paths, &since, session, dry_run, json),
+        UsageAction::Hook => {
+            cmd_usage_hook();
+            Ok(ExitCode::SUCCESS)
+        }
+        UsageAction::Status { check, json } => cmd_usage_status(paths, check, json),
+        UsageAction::Show { since, by, json } => cmd_usage_show(paths, &since, by, json),
+    }
+}
+
+/// `[usage]` of librarian.toml (empty without a librarian.toml). An invalid file is an error:
+/// its `exclude` list must not be skipped.
+fn usage_config(paths: &LibrarianPaths) -> Result<UsageConfig> {
+    if !paths.config_file().exists() {
+        return Ok(UsageConfig::default());
+    }
+    let config = Config::load(&paths.config_file())?;
+    warn_unknown_keys(paths);
+    Ok(config.usage)
+}
+
+fn print_json_line<T: Serialize>(value: &T) -> Result<()> {
+    use std::io::Write;
+    println!("{}", serde_json::to_string(value)?);
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+fn cmd_usage_connect(
+    paths: &LibrarianPaths,
+    token_stdin: bool,
+    endpoint: Option<&str>,
+    name: Option<&str>,
+    no_backfill: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    use std::io::Read;
+    let config = usage_config(paths)?;
+    let mut machine = Machine::load(paths);
+    if let Some(e) = endpoint {
+        machine.endpoint = Some(usage_state::validate_endpoint(e)?);
+    }
+    if let Some(n) = name {
+        let n = n.trim();
+        if n.is_empty() || n.chars().count() > 100 {
+            bail!("--name must be 1 to 100 characters");
+        }
+        machine.name = Some(n.to_string());
+    }
+    let setup = usage::Setup::with_machine(paths, &config, machine.clone());
+    let client = setup.client();
+
+    let token = if token_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).context("Could not read the token from stdin")?;
+        let t = buf.trim().to_string();
+        if t.is_empty() {
+            bail!("--token-stdin: stdin is empty; pipe the token in, e.g. `printf %s \"$TOKEN\" | librarian usage connect --token-stdin`");
+        }
+        t
+    } else if setup.remote {
+        bail!(
+            "In Claude Code cloud nothing is saved (the container is thrown away), so there is no device code here. Create a usage token in Milestone, set {} in this environment's settings, and check it with `librarian usage connect --token-stdin`",
+            usage_state::TOKEN_ENV
+        );
+    } else {
+        let code = usage::device_start(&client, &format!("librarian on {}", setup.host))?;
+        eprintln!(
+            "Open {} to approve this machine (code {}). Waiting…",
+            code.verification_uri_complete, code.user_code
+        );
+        if json {
+            print_json_line(&serde_json::json!({ "event": "device_code", "device": code }))?;
+        }
+        usage::device_wait(&client, &code)?
+    };
+    let identity = usage::check_token(&client, &token)?;
+
+    if setup.remote {
+        let instructions = format!(
+            "In Claude Code cloud nothing is saved: set {} in this environment's settings, then run `librarian claude-settings --apply` from the setup script.",
+            usage_state::TOKEN_ENV
+        );
+        if json {
+            print_json_line(&serde_json::json!({
+                "event": "connected", "cloud": true, "saved": false, "endpoint": setup.endpoint,
+                "host": setup.host, "identity": identity, "instructions": instructions,
+            }))?;
+        } else {
+            println!("{} the token works: {}", "ok".green().bold(), identity.describe());
+            println!("{instructions}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let token_file = usage_state::save_token(paths, &token)?;
+    if machine != Machine::default() {
+        machine.save(paths)?;
+    }
+    let hook = claude_settings::add_usage_hook(paths)?;
+    let env_wins = std::env::var(usage_state::TOKEN_ENV).is_ok_and(|v| !v.trim().is_empty() && v.trim() != token);
+    let backfill = (!no_backfill).then(|| {
+        let saved = Token { value: token.clone(), file: Some(token_file.clone()) };
+        let opts = PushOptions { since: chrono::Duration::days(usage::BACKFILL_DAYS), session: None, dry_run: false };
+        usage::push(&setup, Some(&saved), &opts)
+    });
+    let (backfill, backfill_error) = match backfill {
+        None => (None, None),
+        Some(Ok(r)) => {
+            let err = r.errors.first().cloned();
+            (Some(r), err)
+        }
+        Some(Err(e)) => (None, Some(format!("{e:#}"))),
+    };
+    if json {
+        print_json_line(&serde_json::json!({
+            "event": "connected", "cloud": false, "saved": true, "endpoint": setup.endpoint,
+            "host": setup.host, "identity": identity, "token_file": token_file, "hook": hook,
+            "env_token_wins": env_wins, "backfill": backfill, "backfill_error": backfill_error,
+        }))?;
+    } else {
+        println!("{} connected to {} as {}", "ok".green().bold(), setup.endpoint.url, identity.describe());
+        println!("Token saved to {} (readable only by you); this machine reports as '{}'.", token_file.display(), setup.host);
+        if hook.changed {
+            println!("Added the Stop hook `librarian usage hook` to {}.", hook.settings_file.display());
+            if let Some(b) = &hook.backup {
+                println!("Backup of the previous file: {}", b.display());
+            }
+        } else {
+            println!("The Stop hook `librarian usage hook` is already in {}.", hook.settings_file.display());
+        }
+        if env_wins {
+            println!("{} {} is set in this environment and wins over the saved token", "warn:".yellow().bold(), usage_state::TOKEN_ENV);
+        }
+        match (&backfill, &backfill_error) {
+            (_, Some(e)) => println!("{} sending the last {} days failed: {e}; run `librarian usage push` later", "error:".red().bold(), usage::BACKFILL_DAYS),
+            (Some(r), None) => println!(
+                "Sent the last {} days: {} session(s) accepted, {} unchanged, {} excluded.",
+                usage::BACKFILL_DAYS, r.accepted, r.unchanged, r.excluded
+            ),
+            (None, None) => println!("No backfill (--no-backfill): sessions are sent from the next turn on."),
+        }
+    }
+    Ok(if backfill_error.is_some() { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn cmd_usage_disconnect(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
+    let token_file = usage_state::token_file(paths);
+    let token_deleted = usage_state::delete(&token_file)?;
+    let machine_deleted = usage_state::delete(&usage_state::machine_file(paths))?;
+    let hook = claude_settings::remove_usage_hook(paths)?;
+    let env_token = std::env::var(usage_state::TOKEN_ENV).is_ok_and(|v| !v.trim().is_empty());
+    if json {
+        print_json(&serde_json::json!({
+            "token_file": token_file, "token_deleted": token_deleted, "machine_file_deleted": machine_deleted,
+            "hook_removed": hook.changed, "settings_file": hook.settings_file, "backup": hook.backup,
+            "env_token_set": env_token,
+        }))?;
+    } else {
+        if token_deleted {
+            println!("Deleted {}.", token_file.display());
+        } else {
+            println!("No token file ({}).", token_file.display());
+        }
+        if hook.changed {
+            println!("Removed the Stop hook `librarian usage hook` from {}.", hook.settings_file.display());
+        } else {
+            println!("No `librarian usage hook` Stop hook in {}.", hook.settings_file.display());
+        }
+        if env_token {
+            println!("{} {} is still set, so reporting stays on until you unset it", "warn:".yellow().bold(), usage_state::TOKEN_ENV);
+        } else {
+            println!("{} usage reporting is off on this machine.", "ok".green().bold());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_usage_push(paths: &LibrarianPaths, since: &str, session: Option<String>, dry_run: bool, json: bool) -> Result<ExitCode> {
+    let since = status::parse_duration(since)?;
+    let config = usage_config(paths)?;
+    let setup = usage::Setup::new(paths, &config);
+    let token = usage_state::find_token(paths);
+    let report = usage::push(&setup, token.as_ref(), &PushOptions { since, session, dry_run })?;
+    if json {
+        print_json(&report)?;
+    } else if dry_run {
+        for p in &report.payloads {
+            print_json(p)?;
+        }
+        eprintln!(
+            "Dry run: {} session(s) in {} request(s) would go to {}; {} unchanged, {} excluded. Nothing was sent.",
+            report.sent, report.requests, report.endpoint, report.unchanged, report.excluded
+        );
+    } else {
+        output::print_usage_push(&report);
+    }
+    Ok(if report.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// The Stop hook: start `usage push --session <id>` detached and return at once. Every failure
+/// (no stdin, bad JSON, no token, spawn error) is silent.
+fn cmd_usage_hook() {
+    use std::io::{IsTerminal, Read};
+    let spawn = || -> Option<()> {
+        if std::io::stdin().is_terminal() {
+            return None;
+        }
+        let mut buf = String::new();
+        std::io::stdin().take(1 << 20).read_to_string(&mut buf).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&buf).ok()?;
+        let id = v.get("session_id")?.as_str()?.trim().to_string();
+        if id.is_empty() || id.len() > 200 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return None;
+        }
+        let paths = LibrarianPaths::detect().ok()?;
+        usage_state::find_token(&paths)?;
+        let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+        cmd.args(["usage", "push", "--session", &id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        detach(&mut cmd);
+        cmd.spawn().ok()?;
+        Some(())
+    };
+    let _ = spawn();
+}
+
+/// Run the child in its own process group (Unix) or detached from the console (Windows), so it
+/// outlives the hook and Claude Code does not wait for it.
+#[cfg(unix)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detach(_cmd: &mut std::process::Command) {}
+
+fn cmd_usage_status(paths: &LibrarianPaths, check: bool, json: bool) -> Result<ExitCode> {
+    let config = usage_config(paths)?;
+    let checks = usage_checks(paths, &config, true);
+    let failing = checks.iter().any(|c| c.status == CheckStatus::Fail);
+    if json {
+        print_json(&serde_json::json!({ "ok": !failing, "checks": checks }))?;
+    } else {
+        output::print_usage_checks(&checks);
+    }
+    Ok(if check && failing { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn cmd_usage_show(paths: &LibrarianPaths, since: &str, by: ShowBy, json: bool) -> Result<ExitCode> {
+    let since = status::parse_duration(since)?;
+    let config = usage_config(paths)?;
+    let report = usage::show(paths, &config, since, by);
+    if json {
+        print_json(&report)?;
+    } else {
+        output::print_usage_show(&report);
     }
     Ok(ExitCode::SUCCESS)
 }

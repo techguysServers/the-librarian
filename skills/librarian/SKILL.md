@@ -48,6 +48,8 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | How much context do skills cost, which are unused? | `librarian stats --days 30` |
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
 | Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
+| How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
+| Is usage reporting to Milestone working? | `librarian usage status` |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
@@ -57,7 +59,9 @@ Sandbox "Operation not permitted", a file tool refusing to write under `~/.confi
 
 Do not run these without the user's go-ahead; they change files in every CLI folder or publish:
 `librarian update`, `librarian sync --force`, `librarian remove`, `librarian save` when the user
-has not asked to save.
+has not asked to save, `librarian usage connect` / `disconnect` (turn token reporting to Milestone
+on or off). `usage connect --json` prints a link and code first: show them to the user, who
+approves in the browser.
 
 ## Exit codes
 

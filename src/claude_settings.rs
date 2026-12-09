@@ -39,6 +39,9 @@ use crate::paths::LibrarianPaths;
 /// The SessionStart hook. Any existing hook whose command contains this counts as present
 /// (`librarian status --warn --remote` included).
 pub const HOOK_COMMAND: &str = "librarian status --warn";
+/// The Stop hook of usage reporting, wanted only when a usage token is found. Any Stop hook whose
+/// command contains this counts as present.
+pub const USAGE_HOOK_COMMAND: &str = "librarian usage hook";
 pub const EXCLUDED_COMMAND: &str = "librarian *";
 
 /// Commands that only read, plus the everyday ones that write only librarian's own folders and
@@ -86,16 +89,44 @@ pub struct Report {
     pub backup: Option<PathBuf>,
     pub added: Vec<Entry>,
     pub present: Vec<Entry>,
+    /// Whether the usage-reporting Stop hook is wanted, and why.
+    pub usage_hook: UsageHook,
 }
 
-/// Every entry, in the order they are added.
-pub fn wanted(data_dir: &str, config_dir: &str) -> Vec<Entry> {
-    let mut out = vec![
-        Entry { key: "hooks.SessionStart", value: HOOK_COMMAND.into() },
+/// Whether `claude-settings` wants the usage Stop hook: exactly when a usage token is found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageHook {
+    pub wanted: bool,
+    pub reason: String,
+}
+
+impl UsageHook {
+    /// The line `claude-settings` always prints about it.
+    pub fn line(&self) -> String {
+        let wanted = if self.wanted { "wanted" } else { "not wanted" };
+        format!("Stop hook (usage reporting): {wanted}, {}", self.reason)
+    }
+}
+
+pub fn usage_hook_status(paths: &LibrarianPaths) -> UsageHook {
+    match crate::usage::state::find_token(paths) {
+        Some(t) => UsageHook { wanted: true, reason: format!("a usage token is set ({})", t.origin()) },
+        None => UsageHook { wanted: false, reason: "no usage token (librarian usage connect)".into() },
+    }
+}
+
+/// Every entry, in the order they are added. `usage_hook`: a usage token is found, so the Stop
+/// hook of usage reporting is wanted too.
+pub fn wanted(data_dir: &str, config_dir: &str, usage_hook: bool) -> Vec<Entry> {
+    let mut out = vec![Entry { key: "hooks.SessionStart", value: HOOK_COMMAND.into() }];
+    if usage_hook {
+        out.push(Entry { key: "hooks.Stop", value: USAGE_HOOK_COMMAND.into() });
+    }
+    out.extend([
         Entry { key: "sandbox.excludedCommands", value: EXCLUDED_COMMAND.into() },
         Entry { key: "sandbox.filesystem.allowWrite", value: data_dir.into() },
         Entry { key: "permissions.additionalDirectories", value: config_dir.into() },
-    ];
+    ]);
     for cmd in ALLOW_COMMANDS {
         out.push(Entry { key: "permissions.allow", value: format!("Bash(librarian {cmd} *)") });
     }
@@ -126,11 +157,13 @@ fn absolute_string(dir: &Path) -> String {
 /// Add every missing entry to `root`. Returns (added, already present). Existing entries are
 /// never changed or removed. A key with an unexpected type is an error; `root` may then be
 /// partly changed, so the caller must discard it.
-pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str) -> Result<(Vec<Entry>, Vec<Entry>)> {
+pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str, usage_hook: bool) -> Result<(Vec<Entry>, Vec<Entry>)> {
     let (mut added, mut present) = (Vec::new(), Vec::new());
-    for entry in wanted(data_dir, config_dir) {
+    for entry in wanted(data_dir, config_dir, usage_hook) {
         let is_new = if entry.key == "hooks.SessionStart" {
-            add_hook(root)?
+            add_hook(root, "SessionStart", HOOK_COMMAND)?
+        } else if entry.key == "hooks.Stop" {
+            add_hook(root, "Stop", USAGE_HOOK_COMMAND)?
         } else {
             let path: Vec<&str> = entry.key.split('.').collect();
             let list = array_at(root, &path)?;
@@ -146,17 +179,18 @@ pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str) -> Result<(Vec<
     Ok((added, present))
 }
 
-fn add_hook(root: &mut Value) -> Result<bool> {
-    let list = array_at(root, &["hooks", "SessionStart"])?;
+/// Add a command hook for `event` unless one whose command contains `command` is there.
+fn add_hook(root: &mut Value, event: &str, command: &str) -> Result<bool> {
+    let list = array_at(root, &["hooks", event])?;
     let has = list.iter().any(|group| {
         group["hooks"].as_array().is_some_and(|hooks| {
-            hooks.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(HOOK_COMMAND)))
+            hooks.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(command)))
         })
     });
     if !has {
         let mut hook = Map::new();
         hook.insert("type".into(), "command".into());
-        hook.insert("command".into(), HOOK_COMMAND.into());
+        hook.insert("command".into(), command.into());
         let mut group = Map::new();
         group.insert("hooks".into(), Value::Array(vec![Value::Object(hook)]));
         list.push(Value::Object(group));
@@ -202,43 +236,118 @@ fn read_settings(file: &Path) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
+/// Back the file up (when it existed), then write `root` next to it and rename: a crash never
+/// leaves a half-written settings file. A symlinked settings.json (dotfiles) is written
+/// through, keeping the link. Returns the backup.
+fn write_settings(file: &Path, root: &Value, created: bool) -> Result<Option<PathBuf>> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
+    }
+    let mut backup = None;
+    if !created {
+        let bak = backup_file(file);
+        fs::copy(file, &bak).with_context(|| format!("Could not back up {} to {}", file.display(), bak.display()))?;
+        backup = Some(bak);
+    }
+    let mut text = serde_json::to_string_pretty(root)?;
+    text.push('\n');
+    let real = if file.is_symlink() { crate::paths::canonicalize(file)? } else { file.to_path_buf() };
+    let tmp = backup_file(&real).with_extension("librarian-tmp");
+    fs::write(&tmp, text).with_context(|| format!("Could not write {}", tmp.display()))?;
+    if let Ok(meta) = fs::metadata(&real) {
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    fs::rename(&tmp, &real).with_context(|| format!("Could not write {}", real.display()))?;
+    Ok(backup)
+}
+
 /// Work out what is missing and, with `apply`, write it. Without `apply` nothing is written.
 pub fn run(paths: &LibrarianPaths, apply: bool) -> Result<Report> {
     let file = settings_file(paths);
     let existing = read_settings(&file)?;
     let created = existing.is_none();
     let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
-    let (added, present) = merge(&mut root, &data_dir_string(paths), &config_dir_string(paths))
+    let usage_hook = usage_hook_status(paths);
+    let (added, present) = merge(&mut root, &data_dir_string(paths), &config_dir_string(paths), usage_hook.wanted)
         .with_context(|| format!("Cannot add librarian's settings to {} (nothing was written)", file.display()))?;
     let changed = !added.is_empty();
     let mut backup = None;
     if apply && changed {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
-        }
-        if !created {
-            let bak = backup_file(&file);
-            fs::copy(&file, &bak).with_context(|| format!("Could not back up {} to {}", file.display(), bak.display()))?;
-            backup = Some(bak);
-        }
-        let mut text = serde_json::to_string_pretty(&root)?;
-        text.push('\n');
-        // Write next to it, then rename: a crash never leaves a half-written settings file. A
-        // symlinked settings.json (dotfiles) is written through, keeping the link.
-        let real = if file.is_symlink() { crate::paths::canonicalize(&file)? } else { file.clone() };
-        let tmp = backup_file(&real).with_extension("librarian-tmp");
-        fs::write(&tmp, text).with_context(|| format!("Could not write {}", tmp.display()))?;
-        if let Ok(meta) = fs::metadata(&real) {
-            let _ = fs::set_permissions(&tmp, meta.permissions());
-        }
-        fs::rename(&tmp, &real).with_context(|| format!("Could not write {}", real.display()))?;
+        backup = write_settings(&file, &root, created)?;
     }
     if apply {
         // On Linux an allowWrite path that does not exist yet has no effect.
         fs::create_dir_all(&paths.data_dir)
             .with_context(|| format!("Could not create {}", paths.data_dir.display()))?;
     }
-    Ok(Report { settings_file: file, applied: apply, changed, created, backup, added, present })
+    Ok(Report { settings_file: file, applied: apply, changed, created, backup, added, present, usage_hook })
+}
+
+/// What `usage connect` and `usage disconnect` did to the settings file.
+#[derive(Debug, Clone, Serialize)]
+pub struct HookEdit {
+    pub settings_file: PathBuf,
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<PathBuf>,
+}
+
+/// Add the usage Stop hook (same backup and atomic write as `--apply`). Nothing else changes.
+pub fn add_usage_hook(paths: &LibrarianPaths) -> Result<HookEdit> {
+    let file = settings_file(paths);
+    let existing = read_settings(&file)?;
+    let created = existing.is_none();
+    let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
+    let changed = add_hook(&mut root, "Stop", USAGE_HOOK_COMMAND)
+        .with_context(|| format!("Cannot add the Stop hook to {} (nothing was written)", file.display()))?;
+    let backup = if changed { write_settings(&file, &root, created)? } else { None };
+    Ok(HookEdit { settings_file: file, changed, backup })
+}
+
+/// Remove exactly the usage Stop hook: each hook whose command contains `librarian usage hook`,
+/// then a group (and the `Stop` list) it leaves empty. Nothing else changes; no write when it is
+/// not there.
+pub fn remove_usage_hook(paths: &LibrarianPaths) -> Result<HookEdit> {
+    let file = settings_file(paths);
+    let Some(mut root) = read_settings(&file)? else {
+        return Ok(HookEdit { settings_file: file, changed: false, backup: None });
+    };
+    let changed = remove_hook(&mut root, "Stop", USAGE_HOOK_COMMAND);
+    let backup = if changed { write_settings(&file, &root, false)? } else { None };
+    Ok(HookEdit { settings_file: file, changed, backup })
+}
+
+fn remove_hook(root: &mut Value, event: &str, command: &str) -> bool {
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else { return false };
+    let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else { return false };
+    let mut changed = false;
+    list.retain_mut(|group| {
+        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        let before = inner.len();
+        inner.retain(|h| !h["command"].as_str().is_some_and(|c| c.contains(command)));
+        if inner.len() == before {
+            return true;
+        }
+        changed = true;
+        !inner.is_empty()
+    });
+    if changed && list.is_empty() {
+        hooks.remove(event);
+    }
+    changed
+}
+
+/// For the `usage.hook` check: a Stop hook runs `librarian usage hook`. False when the file is
+/// missing or unreadable.
+pub fn has_usage_hook(paths: &LibrarianPaths) -> bool {
+    let Ok(Some(settings)) = read_settings(&settings_file(paths)) else { return false };
+    settings["hooks"]["Stop"].as_array().is_some_and(|groups| {
+        groups.iter().any(|g| {
+            g["hooks"].as_array().is_some_and(|hs| {
+                hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(USAGE_HOOK_COMMAND)))
+            })
+        })
+    })
 }
 
 /// True when an `excludedCommands` pattern takes every librarian command out of the sandbox:
@@ -344,7 +453,7 @@ pub fn nudge(paths: &LibrarianPaths, config: &Config) -> Option<Nudge> {
         reasons.push(Gap::FileTools);
     }
     // `merge` only changes this in-memory copy.
-    let (_, present) = merge(&mut settings, &data_dir_string(paths), &config_dir_string(paths)).ok()?;
+    let (_, present) = merge(&mut settings, &data_dir_string(paths), &config_dir_string(paths), false).ok()?;
     if present.is_empty() {
         reasons.push(Gap::NotSetUp);
     }
@@ -363,7 +472,7 @@ fn targets_claude(config: &Config) -> bool {
 
 /// Claude Code has run here: `~/.claude` holds something besides the folders a sync creates
 /// (and dotfiles such as `.DS_Store`).
-fn claude_code_in_use(paths: &LibrarianPaths) -> bool {
+pub fn claude_code_in_use(paths: &LibrarianPaths) -> bool {
     fs::read_dir(paths.claude_dir()).into_iter().flatten().flatten().any(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
         !name.starts_with('.') && !LIBRARIAN_CLAUDE_DIRS.contains(&name.as_str())
@@ -417,7 +526,7 @@ mod tests {
         let (_home, paths) = setup();
         let report = run(&paths, false).unwrap();
         assert!(report.changed && report.created && !report.applied);
-        assert_eq!(report.added.len(), wanted("x", "y").len());
+        assert_eq!(report.added.len(), wanted("x", "y", false).len());
         assert!(!settings_file(&paths).exists());
     }
 
@@ -457,7 +566,7 @@ mod tests {
         let bak = fs::read(backup_file(&settings_file(&paths))).unwrap();
         let report = run(&paths, true).unwrap();
         assert!(!report.changed && report.added.is_empty() && report.backup.is_none());
-        assert_eq!(report.present.len(), wanted("x", "y").len());
+        assert_eq!(report.present.len(), wanted("x", "y", false).len());
         assert_eq!(fs::read(settings_file(&paths)).unwrap(), first);
         assert_eq!(fs::read(backup_file(&settings_file(&paths))).unwrap(), bak, "backup untouched");
     }
@@ -672,5 +781,51 @@ mod tests {
             assert_eq!(reasons(&paths), None, "{broken}");
             assert_eq!(fs::read_to_string(settings_file(&paths)).unwrap(), broken);
         }
+    }
+
+    #[test]
+    fn usage_hook_is_added_once_and_removed_alone() {
+        let (_home, paths) = setup();
+        let before = r#"{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "say done" }, { "type": "command", "command": "librarian usage hook" }] }
+    ],
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "librarian status --warn" }] }]
+  }
+}
+"#;
+        write(&paths, before);
+        assert!(has_usage_hook(&paths));
+        assert!(!add_usage_hook(&paths).unwrap().changed, "already there");
+        let edit = remove_usage_hook(&paths).unwrap();
+        assert!(edit.changed && edit.backup.is_some());
+        let s = read(&paths);
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+        assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], HOOK_COMMAND);
+        assert!(!has_usage_hook(&paths));
+        let unchanged = fs::read(settings_file(&paths)).unwrap();
+        assert!(!remove_usage_hook(&paths).unwrap().changed);
+        assert_eq!(fs::read(settings_file(&paths)).unwrap(), unchanged, "no write when absent");
+
+        // Its own group (and an emptied Stop list) go with it.
+        assert!(add_usage_hook(&paths).unwrap().changed);
+        assert_eq!(read(&paths)["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        write(&paths, r#"{ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "librarian usage hook" }] }] } }"#);
+        assert!(remove_usage_hook(&paths).unwrap().changed);
+        assert_eq!(read(&paths), serde_json::json!({ "hooks": {} }));
+    }
+
+    #[test]
+    fn stop_hook_is_wanted_only_with_a_token() {
+        let wanted_keys = |usage: bool| wanted("d", "c", usage).iter().filter(|e| e.key == "hooks.Stop").count();
+        assert_eq!((wanted_keys(false), wanted_keys(true)), (0, 1));
+        let mut root = serde_json::json!({});
+        let (added, _) = merge(&mut root, "d", "c", true).unwrap();
+        assert!(added.iter().any(|e| e.value == USAGE_HOOK_COMMAND));
+        assert_eq!(root["hooks"]["Stop"][0]["hooks"][0]["command"], USAGE_HOOK_COMMAND);
+        let hook = UsageHook { wanted: false, reason: "no usage token (librarian usage connect)".into() };
+        assert_eq!(hook.line(), "Stop hook (usage reporting): not wanted, no usage token (librarian usage connect)");
     }
 }

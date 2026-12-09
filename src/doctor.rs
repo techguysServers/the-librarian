@@ -449,6 +449,26 @@ pub fn run_doctor(
         }
     }
 
+    // Usage reporting
+    match crate::usage::state::find_token(paths) {
+        None => {
+            if crate::claude_settings::claude_code_in_use(paths) {
+                out.push(Severity::Info, "usage.not-connected", "usage", None, "not connected",
+                    Some("`librarian usage connect` reports this machine's Claude Code token usage to Milestone".into()));
+            }
+        }
+        Some(_) => {
+            for c in usage_checks(paths, &config.usage, remote) {
+                let severity = match c.status {
+                    CheckStatus::Fail => Severity::Error,
+                    CheckStatus::Warn => Severity::Warn,
+                    CheckStatus::Ok | CheckStatus::Skip => continue,
+                };
+                out.push(severity, c.code, "usage", None, c.message, c.hint);
+            }
+        }
+    }
+
     let mut findings = out.0;
     findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.code.cmp(b.code)).then(a.subject.cmp(&b.subject)));
     Ok(DoctorReport { findings, skills_checked })
@@ -548,4 +568,120 @@ pub fn artifact_texts(path: &Path, kind: ArtifactKind) -> Vec<String> {
             .collect(),
         ArtifactKind::Command | ArtifactKind::Rule => fs::read_to_string(path).into_iter().collect(),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+    /// Not run: it needs something an earlier check did not get (a token, an answer).
+    Skip,
+}
+
+/// One health check of usage reporting (`librarian usage status`, `doctor`).
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageCheck {
+    pub code: &'static str,
+    pub status: CheckStatus,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+fn check(code: &'static str, status: CheckStatus, message: impl Into<String>, hint: Option<&str>) -> UsageCheck {
+    UsageCheck { code, status, message: message.into(), hint: hint.map(str::to_string) }
+}
+
+/// Days before expiry when `usage.token` warns.
+const TOKEN_WARN_DAYS: i64 = 14;
+
+/// The usage checks: all of them with `network`, otherwise only the offline ones (`hook`,
+/// `backlog`, `repos`, `environment`, and `token` as present or missing).
+pub fn usage_checks(paths: &LibrarianPaths, config: &crate::config::UsageConfig, network: bool) -> Vec<UsageCheck> {
+    use crate::usage::{self, state};
+    use CheckStatus::{Fail, Ok as Pass, Skip, Warn};
+    let setup = usage::Setup::new(paths, config);
+    let token = state::find_token(paths);
+    let st = state::UsageState::load(paths);
+    let mut out = Vec::new();
+    let connect = Some("`librarian usage connect`");
+
+    let me = network.then(|| setup.client().me(token.as_ref().map_or("", |t| t.value.as_str())));
+    let source = setup.endpoint.source.describe();
+    match &me {
+        None => {}
+        Some(Err(e)) => out.push(check("usage.endpoint", Fail, format!("{} is unreachable ({source}): {e:#}", setup.endpoint.url),
+            Some("check the network, or the URL in LIBRARIAN_MILESTONE_URL, usage.json or [usage] endpoint"))),
+        Some(Ok(_)) => out.push(check("usage.endpoint", Pass, format!("{} ({source})", setup.endpoint.url), None)),
+    }
+
+    match (&token, &me) {
+        (None, _) => out.push(check("usage.token", Fail, "no usage token: reporting is off", connect)),
+        (Some(t), Some(Ok(r))) if r.status == 401 => out.push(check("usage.token", Fail,
+            format!("Milestone rejected the token in {} (401): unknown, revoked or expired", t.origin()), connect)),
+        (Some(t), Some(Ok(r))) if r.ok() => {
+            let id = usage::Identity::from_me(&r.body);
+            match id.expires_at {
+                Some(e) if e < chrono::Utc::now() + chrono::Duration::days(TOKEN_WARN_DAYS) => out.push(check("usage.token", Warn,
+                    format!("the token in {} expires on {}", t.origin(), e.format("%Y-%m-%d")), connect)),
+                _ => out.push(check("usage.token", Pass, format!("found in {}", t.origin()), None)),
+            }
+        }
+        (Some(t), _) => out.push(check("usage.token", Pass, format!("found in {}", t.origin()), None)),
+    }
+
+    if network {
+        match (&token, &me) {
+            (Some(_), Some(Ok(r))) if r.ok() => {
+                out.push(check("usage.identity", Pass, usage::Identity::from_me(&r.body).describe(), None))
+            }
+            _ => out.push(check("usage.identity", Skip, "needs a token Milestone accepts", None)),
+        }
+        let answered_426 = match &me {
+            Some(Ok(r)) if r.status == 426 => Some(usage::push_error(r)),
+            _ => None,
+        };
+        match answered_426.or_else(|| st.version_error.clone()) {
+            Some(m) => out.push(check("usage.version", Fail, m, Some("update librarian: run the install command again"))),
+            None if matches!(&me, Some(Ok(_))) => out.push(check("usage.version", Pass, format!("Milestone accepts protocol v{}", usage::PROTOCOL_VERSION), None)),
+            None => out.push(check("usage.version", Skip, "Milestone did not answer", None)),
+        }
+    }
+
+    if token.is_none() {
+        for code in ["usage.hook", "usage.backlog", "usage.repos"] {
+            out.push(check(code, Skip, "not connected", None));
+        }
+    } else {
+        if crate::claude_settings::has_usage_hook(paths) {
+            out.push(check("usage.hook", Pass, "the Stop hook `librarian usage hook` is in ~/.claude/settings.json", None));
+        } else {
+            out.push(check("usage.hook", Fail, "a usage token is set but no Stop hook runs `librarian usage hook`, so sessions are not reported",
+                Some("`librarian claude-settings --apply`")));
+        }
+        let waiting = usage::backlog(paths, &st);
+        if waiting.is_empty() {
+            let last = st.last_push.map(|t| format!(" (last push {})", t.format("%Y-%m-%d %H:%M UTC"))).unwrap_or_default();
+            out.push(check("usage.backlog", Pass, format!("no session waiting{last}"), None));
+        } else {
+            let err = st.latest_error().map(|e| format!("; last error: {e}")).unwrap_or_default();
+            out.push(check("usage.backlog", Warn,
+                format!("{} session(s) changed more than an hour ago and not accepted by Milestone yet{err}", waiting.len()),
+                Some("`librarian usage push`")));
+        }
+        if st.unmatched_repos.is_empty() {
+            out.push(check("usage.repos", Pass, "every repo in the last push belongs to a project", None));
+        } else {
+            out.push(check("usage.repos", Warn,
+                format!("no Milestone project lists these repos, so their sessions show as unassigned: {}", st.unmatched_repos.join(", ")),
+                Some("add the repo to the project's GitHub repos in Milestone")));
+        }
+    }
+
+    let entry = usage::latest_entrypoint(paths).unwrap_or_else(|| "none yet".into());
+    let cloud = if setup.remote { "Claude Code cloud" } else { "not cloud" };
+    out.push(check("usage.environment", Pass, format!("host {}, latest session from {entry}, {cloud}", setup.host), None));
+    out
 }

@@ -11,7 +11,9 @@ Skills can come from anywhere:
 - your own skills, kept in a private git repo that follows you to every machine
 
 `librarian` also shows versions, drift and duplicates, checks skills against each CLI's limits,
-measures their context cost, and tells you which ones you actually use.
+measures their context cost, and tells you which ones you actually use. If your team uses
+Milestone, it can also report how many tokens Claude Code spends, per person, environment and
+repo ([Usage reporting](#usage-reporting-milestone)).
 
 ## Install
 
@@ -188,6 +190,11 @@ level allows `github.com`; if the download fails, also allow `objects.githubuser
 the setup result, so new sessions start with the skills from when it was built; change the setup
 script to rebuild it.
 
+To report token usage from cloud sessions too, add a Milestone usage token as
+`LIBRARIAN_USAGE_TOKEN` to the environment variables and run `librarian claude-settings --apply`
+in the setup script: with the token set, it adds the Stop hook (see
+[Usage reporting](#usage-reporting-milestone)). Sessions report as host `cloud`.
+
 **CI** (GitHub Actions and others): run the same steps with `GH_TOKEN` from a secret.
 
 ## Health and understanding
@@ -198,25 +205,26 @@ script to rebuild it.
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
 | `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |
-| `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes) |
+| `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 | `librarian claude-settings [--apply]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. See [Claude Code settings](#claude-code-settings) |
 
-Usage comes from local logs only: Claude Code transcripts in `~/.claude/projects` and Codex
-sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is sent
-anywhere.
+`stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
+Codex sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is
+sent anywhere. Only `librarian usage` sends anything, and only once you connect it.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Error. Also: `status --check` found a problem, `doctor` found an error (with `--strict`, a warning) |
+| 1 | Error. Also: `status --check` found a problem, `doctor` found an error (with `--strict`, a warning), `usage status --check` found a failure, `usage push` could not send |
 | 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync` or `save` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
 
-`--json` works on every command except `init` and `rules`.
+`--json` works on every command except `init`, `rules` and `usage hook` (which prints nothing and
+always exits 0).
 
 ### Claude Code settings
 
@@ -227,11 +235,16 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | Key | Adds | Why |
 |---|---|---|
 | `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale |
+| `hooks.Stop` | `librarian usage hook`, **only when a usage token is found** (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
 | `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save` | no prompt for the everyday commands |
 | `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
+
+It always prints one line about the Stop hook: `Stop hook (usage reporting): wanted, a usage token
+is set (<where>)` or `Stop hook (usage reporting): not wanted, no usage token (librarian usage
+connect)` (`usage_hook` with `wanted` and `reason` in `--json`).
 
 It only adds entries: existing ones are never changed or removed, and a second run leaves the file
 byte-identical. It creates the file if it is missing, refuses a file that is not valid JSON (exit 1,
@@ -270,6 +283,56 @@ ways:
 - **The listing** (name and description): paid in every session.
 - **The `SKILL.md` body:** paid only when the skill triggers.
 - **Reference files:** paid only when read.
+
+## Usage reporting (Milestone)
+
+`librarian usage` reports how many tokens Claude Code spends to Milestone
+(`https://app.groupmilestones.com`), so a team sees usage per person, environment (Claude Code
+CLI, T3 Code, Claude Desktop, Claude Code cloud) and repo. It reads the Claude Code transcripts
+in `~/.claude/projects` and sends, per session and UTC hour, the request count and token counts
+per model (main session and subagents apart), the number of prompts typed, and the session's
+repo (`owner/name` from `git remote get-url origin`), folder name, branch, Claude Code version
+and entrypoint. **Never sent:** prompts, replies, file paths (only the last folder name), tool
+inputs or outputs. Subagents count toward their parent session.
+
+Reporting is on exactly when this machine has a usage token, and off after `disconnect`.
+
+```bash
+librarian usage connect          # prints a link and a code; approve it in Milestone
+librarian usage show --by repo   # local totals, no network
+librarian usage status           # is it working?
+```
+
+| Command | What it does |
+|---|---|
+| `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days |
+| `librarian usage disconnect [--json]` | Deletes the token and machine files and removes only the `librarian usage hook` Stop hook |
+| `librarian usage push [--since 7d] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since Milestone last accepted them (full running totals, so sending twice changes nothing). `--dry-run` prints the payload and sends nothing (no token needed). Exits 1 when sending fails; failed sessions go again next time |
+| `librarian usage hook` | The Stop hook: starts `usage push --session <id>` in the background and returns at once. Prints nothing and always exits 0 (bad input, no token, server down) |
+| `librarian usage status [--check] [--json]` | Health checks (contacts Milestone): `usage.endpoint` (reachable, and where the URL came from), `usage.token` (missing, rejected, expires within 14 days), `usage.identity` (user, team, token name and scope), `usage.version` (Milestone answered 426: update librarian), `usage.hook` (token but no Stop hook), `usage.backlog` (sessions changed over an hour ago and not accepted, with the last error), `usage.repos` (repos no Milestone project lists), `usage.environment` (host name, latest entrypoint, cloud or not). `--check` exits 1 on a failure |
+| `librarian usage show [--since 7d] [--by day\|repo\|env\|model\|session] [--json]` | Local totals from the transcripts: sessions, requests, input, output, cache write, cache read, total tokens and turns. No network, no token |
+
+`doctor` runs the offline checks (`--remote` adds the network ones). Without a token it adds only
+one note, `usage: not connected`, and only when Claude Code is in use here.
+
+**Which Milestone:** the first of `LIBRARIAN_MILESTONE_URL`, `connect --endpoint` (saved in
+`~/.local/share/librarian/usage.json`), `[usage] endpoint` in `librarian.toml`, and the built-in
+`https://app.groupmilestones.com`.
+
+**Which token:** `LIBRARIAN_USAGE_TOKEN` when set, else the token file. **Host name:** `--name`
+from `connect`, else `cloud` in Claude Code cloud (`CLAUDE_CODE_REMOTE=true`), else the hostname.
+
+**Keep repos out** (applied on this machine, never sent):
+
+```toml
+[usage]
+exclude = ["someone/side-project", "eufekt/*"]   # owner/name globs
+```
+
+**Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Create a
+usage token in Milestone, set it as `LIBRARIAN_USAGE_TOKEN` in the environment's settings
+(`printf %s "$LIBRARIAN_USAGE_TOKEN" | librarian usage connect --token-stdin` checks it), and run
+`librarian claude-settings --apply` from the setup script.
 
 ## Rules and Cursor
 
@@ -332,6 +395,9 @@ outside them is never touched. Installed copies have no plugin namespace, so plu
 | `~/.local/share/librarian/builtin/` | this binary's `librarian` skill, installed like a source (not committed) |
 | `~/.local/share/librarian/worktrees/` | writable git worktrees created by `librarian worktree add` (not committed) |
 | `~/.local/share/librarian/state.json` | what this machine installed, with hashes and `--remote-ttl` cache (not committed) |
+| `~/.local/share/librarian/usage-token` | the Milestone usage token (mode 0600 on macOS and Linux; not committed) |
+| `~/.local/share/librarian/usage.json` | `connect --endpoint` and `--name` for this machine (not committed) |
+| `~/.local/share/librarian/usage-state.json` | what `usage push` sent and Milestone accepted, per session, and the last errors (not committed) |
 
 The same paths are used on Windows, under `%USERPROFILE%`. Environment variables:
 - `LIBRARIAN_CONFIG_DIR` and `LIBRARIAN_DATA_DIR` move the two folders.
@@ -339,6 +405,8 @@ The same paths are used on Windows, under `%USERPROFILE%`. Environment variables
   tests and sandboxes.
 - A variable that is set but empty is an error (exit 1), so a failed `$(mktemp -d)` never falls
   back to your real home folder.
+- `LIBRARIAN_USAGE_TOKEN` (a usage token, wins over the token file) and `LIBRARIAN_MILESTONE_URL`
+  (another Milestone, e.g. `http://localhost:3000`) are for [usage reporting](#usage-reporting-milestone).
 
 ## Developing
 

@@ -24,6 +24,7 @@ const ALL4: [Target; 4] = [Target::Claude, Target::Cursor, Target::Codex, Target
 fn personal_config() -> Config {
     Config {
         version: 1,
+        usage: Default::default(),
         defaults: Defaults { targets: ALL4.to_vec() },
         sources: Vec::new(),
     }
@@ -150,6 +151,7 @@ fn update_reports_removed_and_changed_items_with_their_commits() {
     let paths = LibrarianPaths::with_home(home.path());
     let config = Config {
         version: 1,
+        usage: Default::default(),
         defaults: Defaults { targets: vec![Target::Cursor] },
         sources: vec![SourceConfig {
             name: "tg".into(),
@@ -193,6 +195,7 @@ fn doctor_explain_and_stats_on_a_realistic_setup() {
     let paths = LibrarianPaths::with_home(home.path());
     let config = Config {
         version: 1,
+        usage: Default::default(),
         defaults: Defaults { targets: vec![Target::Cursor, Target::Gemini] },
         sources: vec![SourceConfig {
             name: "tg".into(),

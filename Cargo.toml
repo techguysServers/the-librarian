@@ -25,6 +25,8 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 toml = "0.8"
 toml_edit = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 walkdir = "2"
 
 [dev-dependencies]
