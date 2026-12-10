@@ -298,6 +298,23 @@ pub enum Commands {
         action: WorktreeAction,
     },
 
+    /// Update librarian to the latest release: download that release's installer, run it into
+    /// this binary's folder, check the new version, then run `librarian sync` with it (when a
+    /// librarian.toml exists) so the built-in `librarian` skill matches. No prompts. `status`,
+    /// `sync`, `update`, `save` and `doctor` print one `warn:` line when a newer release is out
+    /// (checked at most once a day), and `status --warn` tells the agent at session start
+    SelfUpdate {
+        /// Only check: print the installed and the latest version, change nothing
+        #[arg(long)]
+        check: bool,
+        /// Do not run `librarian sync` after updating
+        #[arg(long)]
+        no_sync: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Report Claude Code token usage to Milestone: connect this machine, push, check, or show
     /// local totals. Sends counts and session metadata only (never prompts, replies, file paths
     /// or tool data). Reporting is on exactly when a usage token is found

@@ -24,7 +24,9 @@ use the_librarian::status::RemoteCheck;
 use the_librarian::sync::{SyncOptions, SyncReport};
 use the_librarian::usage::state::{self as usage_state, Machine, Token};
 use the_librarian::usage::{self, PushOptions, ShowBy};
-use the_librarian::{builtin, claude_settings, explain, git, output, scaffold, stats, status, sync, worktree};
+use the_librarian::{
+    builtin, claude_settings, explain, git, output, scaffold, self_update, stats, status, sync, worktree,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -47,8 +49,19 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let paths = LibrarianPaths::detect()?;
+    self_update::remove_old_binary();
+    // Commands after which a newer librarian release is mentioned on stderr (`status --warn`
+    // puts it in its own line instead).
+    let notify = matches!(
+        cli.command,
+        Commands::Status { warn: false, .. }
+            | Commands::Sync { .. }
+            | Commands::Update { .. }
+            | Commands::Save { .. }
+            | Commands::Doctor { .. }
+    );
 
-    match cli.command {
+    let result = match cli.command {
         Commands::Init { force, remote, no_git } => cmd_init(&paths, force, remote.as_deref(), no_git),
         Commands::Status { remote, remote_ttl, all, check, quiet, warn, json } => {
             if warn {
@@ -96,7 +109,19 @@ fn run() -> Result<ExitCode> {
         Commands::Rules { target } => cmd_rules(&paths, target),
         Commands::ClaudeSettings { apply, json } => cmd_claude_settings(&paths, apply, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
+        Commands::SelfUpdate { check, no_sync, json } => cmd_self_update(&paths, check, no_sync, json),
         Commands::Usage { action } => cmd_usage(&paths, action),
+    };
+    if notify {
+        warn_if_outdated(&paths);
+    }
+    result
+}
+
+/// One `warn:` line on stderr when a newer librarian release is out (checked at most once a day).
+fn warn_if_outdated(paths: &LibrarianPaths) {
+    if let Some(notice) = self_update::notice(paths) {
+        eprintln!("{} {}", "warn:".yellow().bold(), notice.warning());
     }
 }
 
@@ -313,8 +338,13 @@ fn cmd_status(
     Ok(ExitCode::from(1))
 }
 
-/// `status --warn`: one line for a SessionStart hook, never a failing exit code.
+/// `status --warn`: a line for a SessionStart hook, never a failing exit code. A newer release
+/// gets its own line first, worded for the agent that reads it.
 fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str>) -> ExitCode {
+    // Before the skills check, which saves state.json after reading it.
+    if let Some(notice) = self_update::notice(paths) {
+        println!("{}", notice.session_line());
+    }
     let result = (|| -> Result<Vec<String>> {
         let remote_mode = resolve_remote_check(remote, remote_ttl)?;
         let config = load_config(paths)?;
@@ -833,6 +863,93 @@ fn cmd_adopt(
     output::print_sync_report(&report);
     if items.iter().any(|i| i.candidate.kind == ArtifactKind::Rule) {
         println!("Cursor has no global rules file: paste `librarian rules` into Cursor Settings > Rules > User Rules.");
+    }
+    Ok(code)
+}
+
+#[derive(Serialize)]
+struct SelfUpdated {
+    current: String,
+    latest: String,
+    update_available: bool,
+    updated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    /// The `sync --json` report of the new binary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync: Option<serde_json::Value>,
+}
+
+/// `self-update`: install the latest release over this binary, then `sync` with the new one so
+/// the built-in `librarian` skill it carries is installed too. Exit code: 0, 1, or sync's 2.
+fn cmd_self_update(paths: &LibrarianPaths, check: bool, no_sync: bool, json: bool) -> Result<ExitCode> {
+    let current = self_update::CURRENT.to_string();
+    let latest = self_update::check_now(paths)?;
+    let available = self_update::is_newer(&latest, &current);
+    let mut report = SelfUpdated {
+        current: current.clone(),
+        latest: latest.clone(),
+        update_available: available,
+        updated: false,
+        path: None,
+        sync: None,
+    };
+    if check || !available {
+        if json {
+            print_json(&report)?;
+        } else if available {
+            println!("librarian {latest} is available (this is {current}): run `librarian self-update`.");
+        } else {
+            println!("{} librarian {current} is the latest release.", "ok".green().bold());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let dir = self_update::install_dir()?;
+    if usage_state::is_remote() {
+        eprintln!(
+            "{} in Claude Code cloud this update lasts until the session ends; rebuild the environment (edit its setup script) to keep it",
+            "warn:".yellow().bold()
+        );
+    }
+    self_update::install(&latest, &dir)?;
+    let exe = self_update::binary_in(&dir);
+    report.updated = true;
+    report.path = Some(exe.display().to_string());
+    if !json {
+        println!("{} updated librarian {current} -> {latest} ({})", "ok".green().bold(), exe.display());
+    }
+
+    let mut code = ExitCode::SUCCESS;
+    if !no_sync && paths.config_file().exists() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("sync");
+        let status = if json {
+            let out = cmd
+                .arg("--json")
+                .stderr(std::process::Stdio::inherit())
+                .output()
+                .with_context(|| format!("Could not run {} sync", exe.display()))?;
+            report.sync = serde_json::from_slice(&out.stdout).ok();
+            out.status
+        } else {
+            println!("Running `librarian sync` with the new version:");
+            cmd.status().with_context(|| format!("Could not run {} sync", exe.display()))?
+        };
+        code = match status.code() {
+            Some(0) => ExitCode::SUCCESS,
+            Some(2) => ExitCode::from(2),
+            _ => {
+                eprintln!(
+                    "{} librarian was updated, but `librarian sync` failed; run it again",
+                    "error:".red().bold()
+                );
+                ExitCode::from(1)
+            }
+        };
+    }
+    if json {
+        print_json(&report)?;
     }
     Ok(code)
 }

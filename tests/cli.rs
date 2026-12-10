@@ -16,9 +16,20 @@ fn librarian(home: &Path, args: &[&str]) -> (i32, String, String) {
 /// The binary with extra environment variables and, optionally, text on stdin. Usage-reporting
 /// variables from the developer's own environment never leak in.
 fn librarian_with(home: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> (i32, String, String) {
+    librarian_exe(Path::new(env!("CARGO_BIN_EXE_librarian")), home, args, env, stdin)
+}
+
+/// Like `librarian_with`, with another copy of the binary (`self-update` replaces the one it runs).
+fn librarian_exe(
+    exe: &Path,
+    home: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin: Option<&str>,
+) -> (i32, String, String) {
     use std::io::Write;
     use std::process::Stdio;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_librarian"));
+    let mut cmd = Command::new(exe);
     cmd.args(args)
         .env("LIBRARIAN_HOME", home)
         .env("HOME", home)
@@ -32,6 +43,9 @@ fn librarian_with(home: &Path, args: &[&str], env: &[(&str, &str)], stdin: Optio
         .env_remove("LIBRARIAN_USAGE_TOKEN")
         .env_remove("LIBRARIAN_MILESTONE_URL")
         .env_remove("CLAUDE_CODE_REMOTE")
+        // Never GitHub: tests that check for releases pass LIBRARIAN_RELEASES_URL and clear this.
+        .env("LIBRARIAN_NO_UPDATE_CHECK", "1")
+        .env_remove("LIBRARIAN_RELEASES_URL")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -688,10 +702,15 @@ mod fake {
                     let req = Req { method, path, auth, body: String::from_utf8_lossy(&body).into_owned() };
                     let (status, resp) = handler(&req);
                     log.lock().unwrap().push(req);
-                    let reply = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                        resp.len()
-                    );
+                    // A 3xx answer's text is its Location.
+                    let reply = if (300..400).contains(&status) {
+                        format!("HTTP/1.1 {status} X\r\nLocation: {resp}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                    };
                     let _ = stream.write_all(reply.as_bytes());
                     let _ = stream.flush();
                 }
@@ -1187,4 +1206,176 @@ fn doctor_reports_usage_only_when_relevant() {
     let found = usage_findings(&[("LIBRARIAN_USAGE_TOKEN", GOOD)]);
     assert!(found.contains(&("usage.hook".to_string(), "error".to_string())), "{found:?}");
     assert!(!found.iter().any(|(c, _)| c == "usage.endpoint"), "offline: no network checks {found:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `librarian self-update` and the newer-release notice, against fake releases. Never GitHub.
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Fake GitHub releases: `/latest` redirects to `/tag/v<latest>`, and the installer of that
+/// release is `installer` (404 when `None`).
+fn releases(latest: &'static str, installer: Option<&'static str>) -> fake::Server {
+    fake::Server::start(move |r| {
+        let wanted = format!("/download/v{latest}/{}", if cfg!(windows) { "the-librarian-installer.ps1" } else { "the-librarian-installer.sh" });
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/latest") => (302, format!("/tag/v{latest}")),
+            ("GET", p) if p == wanted => match installer {
+                Some(script) => (200, script.to_string()),
+                None => (404, "Not Found".into()),
+            },
+            _ => (404, "Not Found".into()),
+        }
+    })
+}
+
+fn checks_of(server: &fake::Server) -> usize {
+    server.requests.lock().unwrap().iter().filter(|r| r.path == "/latest").count()
+}
+
+/// The release check turned on, against `server`.
+fn release_env(server: &fake::Server) -> [(&'static str, String); 2] {
+    [("LIBRARIAN_NO_UPDATE_CHECK", String::new()), ("LIBRARIAN_RELEASES_URL", server.url.clone())]
+}
+
+fn with<'a>(env: &'a [(&'static str, String)], extra: &[(&'static str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    env.iter().map(|(k, v)| (*k, v.as_str())).chain(extra.iter().copied()).collect()
+}
+
+/// A copy of the binary in `<dir>/bin`, outside `target/`, so `self-update` may replace it.
+fn installed_copy(dir: &Path) -> std::path::PathBuf {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(if cfg!(windows) { "librarian.exe" } else { "librarian" });
+    fs::copy(env!("CARGO_BIN_EXE_librarian"), &exe).unwrap();
+    exe
+}
+
+#[test]
+fn self_update_check_reports_a_newer_release() {
+    let home = tempdir().unwrap();
+    let server = releases("99.0.0", None);
+    let env = release_env(&server);
+    let (code, out, err) = librarian_with(home.path(), &["self-update", "--check", "--json"], &with(&env, &[]), None);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["current"], VERSION);
+    assert_eq!(v["latest"], "99.0.0");
+    assert_eq!(v["update_available"], true);
+    assert_eq!(v["updated"], false);
+
+    let same = releases(VERSION, None);
+    let env = release_env(&same);
+    let (code, out, _) = librarian_with(home.path(), &["self-update"], &with(&env, &[]), None);
+    assert_eq!(code, 0);
+    assert!(out.contains("is the latest release"), "{out}");
+}
+
+#[test]
+fn commands_warn_about_a_newer_release_once_a_day() {
+    let home = tempdir().unwrap();
+    assert_eq!(librarian(home.path(), &["init", "--no-git"]).0, 0);
+    let server = releases("99.0.0", None);
+    let env = release_env(&server);
+    let (code, _, err) = librarian_with(home.path(), &["status"], &with(&env, &[]), None);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("warn: librarian 99.0.0 is available"), "{err}");
+    assert!(err.contains("librarian self-update"), "{err}");
+    let (_, _, err) = librarian_with(home.path(), &["sync"], &with(&env, &[]), None);
+    assert!(err.contains("librarian 99.0.0 is available"), "{err}");
+    assert_eq!(checks_of(&server), 1, "the second command reuses the day's check");
+
+    // Turned off: no line and no request.
+    let (_, _, err) = librarian_with(home.path(), &["status"], &[("LIBRARIAN_RELEASES_URL", &server.url)], None);
+    assert!(!err.contains("is available"), "{err}");
+    assert_eq!(checks_of(&server), 1);
+}
+
+#[test]
+fn an_unreachable_release_server_stays_silent() {
+    let home = tempdir().unwrap();
+    assert_eq!(librarian(home.path(), &["init", "--no-git"]).0, 0);
+    let env = [("LIBRARIAN_NO_UPDATE_CHECK", ""), ("LIBRARIAN_RELEASES_URL", "http://127.0.0.1:9")];
+    let (code, out, err) = librarian_with(home.path(), &["status"], &env, None);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("warn: librarian"), "{err}");
+    assert!(!out.contains("available"), "{out}");
+}
+
+#[test]
+fn session_start_tells_the_agent_to_update() {
+    let home = tempdir().unwrap();
+    assert_eq!(librarian(home.path(), &["init", "--no-git"]).0, 0);
+    let server = releases("99.0.0", None);
+    let env = release_env(&server);
+    let (code, out, _) = librarian_with(home.path(), &["status", "--warn"], &with(&env, &[]), None);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("librarian: version 99.0.0 is available"), "{out}");
+    assert!(out.contains("Run `librarian self-update`, then tell the user"), "{out}");
+
+    // Claude Code cloud: updating the container would not last, so the user rebuilds it.
+    let cloud = tempdir().unwrap();
+    assert_eq!(librarian(cloud.path(), &["init", "--no-git"]).0, 0);
+    let (_, out, _) =
+        librarian_with(cloud.path(), &["status", "--warn"], &with(&env, &[("CLAUDE_CODE_REMOTE", "true")]), None);
+    assert!(out.contains("rebuild the environment"), "{out}");
+    assert!(!out.contains("Run `librarian self-update`"), "{out}");
+}
+
+#[test]
+fn self_update_refuses_a_development_build() {
+    let home = tempdir().unwrap();
+    let server = releases("99.0.0", None);
+    let env = release_env(&server);
+    let (code, _, err) = librarian_with(home.path(), &["self-update"], &with(&env, &[]), None);
+    assert_eq!(code, 1);
+    assert!(err.contains("development build"), "{err}");
+}
+
+#[test]
+fn self_update_waits_for_a_release_without_installer() {
+    let home = tempdir().unwrap();
+    let exe = installed_copy(home.path());
+    let server = releases("99.0.0", None);
+    let env = release_env(&server);
+    let (code, _, err) = librarian_exe(&exe, home.path(), &["self-update"], &with(&env, &[]), None);
+    assert_eq!(code, 1);
+    assert!(err.contains("Release 99.0.0 has no installer yet"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn self_update_installs_the_release_next_to_the_binary() {
+    // Stands in for dist's installer: quiet, unmanaged, into the folder it is given.
+    const INSTALLER: &str = r#"#!/bin/sh
+[ "$1" = "--quiet" ] || { echo "expected --quiet" >&2; exit 9; }
+[ "$THE_LIBRARIAN_NO_MODIFY_PATH" = "1" ] || { echo "would modify PATH" >&2; exit 8; }
+dir="$THE_LIBRARIAN_UNMANAGED_INSTALL"
+printf '#!/bin/sh\necho "librarian 99.0.0"\n' > "$dir/librarian.new" && chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
+"#;
+    let home = tempdir().unwrap();
+    let exe = installed_copy(home.path());
+    let server = releases("99.0.0", Some(INSTALLER));
+    let env = release_env(&server);
+    let (code, out, err) = librarian_exe(&exe, home.path(), &["self-update", "--json"], &with(&env, &[]), None);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["updated"], true);
+    assert_eq!(v["latest"], "99.0.0");
+    assert!(v["path"].as_str().unwrap().ends_with("bin/librarian"), "{v}");
+    assert!(v.get("sync").is_none(), "no librarian.toml, so no sync: {v}");
+    let new = Command::new(&exe).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&new.stdout).trim(), "librarian 99.0.0");
+}
+
+#[cfg(unix)]
+#[test]
+fn self_update_reports_an_installer_that_installs_nothing() {
+    let home = tempdir().unwrap();
+    let exe = installed_copy(home.path());
+    let server = releases("99.0.0", Some("#!/bin/sh\nexit 0\n"));
+    let env = release_env(&server);
+    let (code, _, err) = librarian_exe(&exe, home.path(), &["self-update"], &with(&env, &[]), None);
+    assert_eq!(code, 1);
+    assert!(err.contains(&format!("reports `librarian {VERSION}` instead of librarian 99.0.0")), "{err}");
 }

@@ -35,8 +35,12 @@ librarian --version
 ```
 
 The installer puts `librarian` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows) and adds
-that folder to your PATH; open a new terminal if `librarian` is not found. To update, run the same
-command again, then `librarian sync` (it also updates the `librarian` skill). Each release lists
+that folder to your PATH; open a new terminal if `librarian` is not found. To update, run
+`librarian self-update`: it installs the latest release over this one, wherever it lives, then
+runs `librarian sync` so the `librarian` skill matches. You rarely type it: once a day `status`,
+`sync`, `update`, `save` and `doctor` print `warn: librarian X is available`, and the
+SessionStart hook (see [Claude Code settings](#claude-code-settings)) tells your agent at the start
+of a session, so the agent updates and tells you in one line. Each release lists
 its binaries on the [releases page](https://github.com/techguysServers/the-librarian/releases),
 with checksums and a build attestation (see [SECURITY.md](SECURITY.md)).
 
@@ -188,7 +192,8 @@ steps into the setup script and add `GH_TOKEN` to its environment variables. The
 level allows `github.com`; if the download fails, also allow `objects.githubusercontent.com` and
 `release-assets.githubusercontent.com`, where GitHub serves release files. The environment caches
 the setup result, so new sessions start with the skills from when it was built; change the setup
-script to rebuild it.
+script to rebuild it. That is also how a cloud environment gets a newer librarian: `self-update`
+there would last one session, so the SessionStart line says to rebuild instead.
 
 To report token usage from cloud sessions too, add a Milestone usage token as
 `LIBRARIAN_USAGE_TOKEN` to the environment variables and run `librarian claude-settings --apply`
@@ -203,13 +208,14 @@ in the setup script: with the token set, it adds the Stop hook (see
 |---|---|
 | `librarian status [--all] [--remote \| --remote-ttl 4h]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile. `--remote-ttl` reuses a cached upstream check from `state.json` until it expires |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
-| `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks) |
+| `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks). A newer librarian release gets its own line first, telling the agent to run `librarian self-update` |
 | `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |
 | `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 | `librarian claude-settings [--apply]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. See [Claude Code settings](#claude-code-settings) |
+| `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
 Codex sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is
@@ -221,7 +227,7 @@ sent anywhere. Only `librarian usage` sends anything, and only once you connect 
 |---|---|
 | 0 | Done |
 | 1 | Error. Also: `status --check` found a problem, `doctor` found an error (with `--strict`, a warning), `usage status --check` found a failure, `usage push` could not send |
-| 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync` or `save` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
+| 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync`, `save` or the `sync` after `self-update` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
 
 `--json` works on every command except `init`, `rules` and `usage hook` (which prints nothing and
 always exits 0).
@@ -234,12 +240,12 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 
 | Key | Adds | Why |
 |---|---|---|
-| `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale |
+| `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale, or when a newer librarian is out |
 | `hooks.Stop` | `librarian usage hook \|\| true`, **only when a usage token is found** (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
-| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save` | no prompt for the everyday commands |
+| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save`, `self-update` | no prompt for the everyday commands, and none for an agent that updates librarian |
 | `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
 
 It always prints one line about the Stop hook: `Stop hook (usage reporting): wanted, a usage token
@@ -394,7 +400,7 @@ outside them is never touched. Installed copies have no plugin namespace, so plu
 | `~/.local/share/librarian/sources/` | cached git clones (not committed) |
 | `~/.local/share/librarian/builtin/` | this binary's `librarian` skill, installed like a source (not committed) |
 | `~/.local/share/librarian/worktrees/` | writable git worktrees created by `librarian worktree add` (not committed) |
-| `~/.local/share/librarian/state.json` | what this machine installed, with hashes and `--remote-ttl` cache (not committed) |
+| `~/.local/share/librarian/state.json` | what this machine installed, with hashes, the `--remote-ttl` cache and the last release check (not committed) |
 | `~/.local/share/librarian/usage-token` | the Milestone usage token (mode 0600 on macOS and Linux; not committed) |
 | `~/.local/share/librarian/usage.json` | `connect --endpoint` and `--name` for this machine (not committed) |
 | `~/.local/share/librarian/usage-state.json` | what `usage push` sent and Milestone accepted, per session, and the last errors (not committed) |
@@ -407,6 +413,8 @@ The same paths are used on Windows, under `%USERPROFILE%`. Environment variables
   back to your real home folder.
 - `LIBRARIAN_USAGE_TOKEN` (a usage token, wins over the token file) and `LIBRARIAN_MILESTONE_URL`
   (another Milestone, e.g. `http://localhost:3000`) are for [usage reporting](#usage-reporting-milestone).
+- `LIBRARIAN_NO_UPDATE_CHECK=1` turns off the daily check for a newer release (`self-update`
+  still works). `LIBRARIAN_RELEASES_URL` points both at other releases (for tests).
 
 ## Developing
 

@@ -19,6 +19,7 @@ pub mod readers;
 pub mod refs;
 pub mod rules;
 pub mod scaffold;
+pub mod self_update;
 pub mod state;
 pub mod stats;
 pub mod status;
