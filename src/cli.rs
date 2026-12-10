@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 use crate::config::{ArtifactKind, Target};
 use crate::usage::ShowBy;
@@ -320,6 +321,14 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Claude Code cloud environments: `setup` goes in the environment's setup script, `session`
+    /// is the SessionStart hook it adds. Both live in the binary, so a new release changes them
+    /// without editing any setup script
+    Cloud {
+        #[command(subcommand)]
+        action: CloudAction,
+    },
+
     /// Report Claude Code token usage to Milestone: connect this machine, push, check, or show
     /// local totals. Sends counts and session metadata only (never prompts, replies, file paths
     /// or tool data). Reporting is on exactly when a usage token is found
@@ -450,5 +459,43 @@ pub enum WorktreeAction {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudAction {
+    /// For the environment's setup script, which runs once per build without the environment's
+    /// variables: link librarian into --link-dir so hooks find it, make `librarian cloud session`
+    /// the first SessionStart hook (replacing an older `librarian-bootstrap` hook), and apply
+    /// `claude-settings --apply --usage-hook`
+    Setup {
+        /// The config repo each session clones
+        #[arg(long, value_name = "URL")]
+        remote: String,
+        /// The environment variable with a GitHub token that can read the config repo and the
+        /// sources (read only when git asks, never stored)
+        #[arg(long, value_name = "NAME", default_value = crate::cloud::DEFAULT_TOKEN_ENV)]
+        token_env: String,
+        /// Where to link the binary
+        #[arg(long, value_name = "DIR", default_value = crate::cloud::DEFAULT_LINK_DIR)]
+        link_dir: PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// The SessionStart hook `cloud setup` adds. Updates librarian to the latest release (unless
+    /// LIBRARIAN_NO_UPDATE_CHECK is set), gives the token in --token-env to the config repo and
+    /// each https://github.com source (a git credential helper per exact repo), clones the
+    /// config, syncs, then prints `librarian status --warn`. Always exits 0 and prints
+    /// `librarian: skills synced` or `librarian: setup failed (...)`; details go to
+    /// cloud-session.log in the data folder
+    Session {
+        /// The config repo to clone
+        #[arg(long, value_name = "URL")]
+        remote: String,
+        /// The environment variable with the GitHub token
+        #[arg(long, value_name = "NAME", default_value = crate::cloud::DEFAULT_TOKEN_ENV)]
+        token_env: String,
     },
 }

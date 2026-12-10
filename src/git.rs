@@ -51,6 +51,11 @@ pub fn redact_credentials(text: &str) -> String {
 }
 
 /// Run git in `dir` (no terminal prompts) and return its trimmed stdout.
+/// `git <args>` outside any repository (e.g. `git config --global`).
+pub fn run(args: &[&str]) -> Result<String> {
+    run_git(args, None)
+}
+
 pub fn run_in(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(args, Some(dir))
 }

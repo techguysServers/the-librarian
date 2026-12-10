@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use the_librarian::changes::compare_locks;
-use the_librarian::cli::{Cli, Commands, UsageAction, WorktreeAction};
+use the_librarian::cli::{Cli, CloudAction, Commands, UsageAction, WorktreeAction};
 use the_librarian::config::{
     ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, UsageConfig, infer_source_name, normalize_repo_url,
     starter_toml,
@@ -25,7 +25,7 @@ use the_librarian::sync::{SyncOptions, SyncReport};
 use the_librarian::usage::state::{self as usage_state, Machine, Token};
 use the_librarian::usage::{self, PushOptions, ShowBy};
 use the_librarian::{
-    builtin, claude_settings, explain, git, output, scaffold, self_update, stats, status, sync, worktree,
+    builtin, claude_settings, cloud, explain, git, output, scaffold, self_update, stats, status, sync, worktree,
 };
 
 fn main() -> ExitCode {
@@ -110,6 +110,12 @@ fn run() -> Result<ExitCode> {
         Commands::ClaudeSettings { apply, usage_hook, json } => cmd_claude_settings(&paths, apply, usage_hook, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
         Commands::SelfUpdate { check, no_sync, json } => cmd_self_update(&paths, check, no_sync, json),
+        Commands::Cloud { action: CloudAction::Setup { remote, token_env, link_dir, json } } => {
+            cmd_cloud_setup(&paths, &remote, &token_env, &link_dir, json)
+        }
+        Commands::Cloud { action: CloudAction::Session { remote, token_env } } => {
+            return Ok(cmd_cloud_session(&paths, &remote, &token_env));
+        }
         Commands::Usage { action } => cmd_usage(&paths, action),
     };
     if notify {
@@ -981,6 +987,166 @@ fn cmd_explain(paths: &LibrarianPaths, name: &str, days: u32, json: bool) -> Res
         output::print_explain(&e);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct CloudSetupReport {
+    link: Option<String>,
+    session_hook: String,
+    settings_file: String,
+    changed: bool,
+}
+
+/// `librarian cloud setup`: the setup script's part (no environment variables there).
+fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_dir: &Path, json: bool) -> Result<ExitCode> {
+    cloud::validate_remote(remote)?;
+    cloud::validate_env_name(token_env)?;
+    let link = match cloud::link_binary(link_dir) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("{} {e:#}; hooks will only find librarian if it is on PATH", "warn:".yellow().bold());
+            None
+        }
+    };
+    let command = cloud::session_command(remote, token_env);
+    // The session hook first: `claude-settings` then sees it and adds no separate `status --warn`.
+    let hook = claude_settings::set_session_hook(paths, &command, cloud::SESSION_TIMEOUT_SECS)?;
+    let settings = claude_settings::run(paths, true, true)?;
+    let report = CloudSetupReport {
+        link: link.as_ref().map(|l| l.display().to_string()),
+        session_hook: command,
+        settings_file: settings.settings_file.display().to_string(),
+        changed: hook.changed || settings.changed,
+    };
+    if json {
+        print_json(&report)?;
+    } else {
+        if let Some(l) = &report.link {
+            println!("{} librarian linked at {l}", "ok".green().bold());
+        }
+        println!("{} first SessionStart hook: {}", "ok".green().bold(), report.session_hook);
+        println!(
+            "{} Claude Code settings in {} {}",
+            "ok".green().bold(),
+            report.settings_file,
+            if report.changed { "updated (usage Stop hook included)" } else { "already up to date" }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `librarian cloud session`: the SessionStart hook. Prints one line for the agent (then any
+/// `status --warn` line) and always exits 0, so a failure never blocks the session.
+fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> ExitCode {
+    use std::io::Write;
+    use std::process::Command;
+    let log_path = paths.data_dir.join("cloud-session.log");
+    let _ = fs::create_dir_all(&paths.data_dir);
+    let updated_from = std::env::var(cloud::UPDATED_FROM_ENV).ok().filter(|v| !v.trim().is_empty());
+    // The re-run by a new binary appends to the log its parent started.
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(updated_from.is_some())
+        .truncate(updated_from.is_none())
+        .open(&log_path)
+        .ok();
+    let mut note = |text: &str| {
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(f, "{} {text}", Utc::now().format("%H:%M:%S"));
+        }
+    };
+    note(&format!("librarian {} cloud session, remote {remote}", self_update::CURRENT));
+
+    // 1. The latest release, then the rest of the work by that binary.
+    if updated_from.is_none() && !self_update::check_disabled() {
+        match self_update::fetch_latest(&self_update::releases_base(), std::time::Duration::from_secs(10)) {
+            Ok(latest) if self_update::is_newer(&latest, self_update::CURRENT) => {
+                let installed = self_update::install_dir()
+                    .and_then(|dir| self_update::install(&latest, &dir).map(|_| self_update::binary_in(&dir)));
+                match installed {
+                    Ok(new) => {
+                        note(&format!("updated to {latest}; continuing with {}", new.display()));
+                        let rerun = Command::new(&new)
+                            .args(["cloud", "session", "--remote", remote, "--token-env", token_env])
+                            .env(cloud::UPDATED_FROM_ENV, self_update::CURRENT)
+                            .status();
+                        match rerun {
+                            Ok(_) => return ExitCode::SUCCESS,
+                            Err(e) => note(&format!("could not run the new binary: {e}; continuing with this one")),
+                        }
+                    }
+                    Err(e) => note(&format!("update to {latest} failed: {e:#}")),
+                }
+            }
+            Ok(latest) => note(&format!("latest release is {latest}: up to date")),
+            Err(e) => note(&format!("could not check for a newer release: {e:#}")),
+        }
+    }
+
+    // 2. Token, config, sync.
+    let result = (|| -> Result<i32> {
+        cloud::validate_remote(remote)?;
+        cloud::validate_env_name(token_env)?;
+        let token_set = std::env::var(token_env).is_ok_and(|v| !v.trim().is_empty());
+        let helper = cloud::credential_helper(token_env);
+        if token_set {
+            for url in cloud::credential_urls(remote, &[]) {
+                cloud::set_credential(&url, &helper)?;
+            }
+        } else {
+            note(&format!("{token_env} is not set: only public repos can be read"));
+        }
+        if !paths.config_file().exists() {
+            if !dir_is_empty(&paths.config_dir) {
+                bail!("{} has files but no librarian.toml", paths.config_dir.display());
+            }
+            git::clone(remote, &paths.config_dir)?;
+            note(&format!("cloned {remote} into {}", paths.config_dir.display()));
+        }
+        if token_set {
+            let config = load_config(paths)?;
+            let repos: Vec<String> = config.sources.iter().map(|s| s.repo.clone()).collect();
+            let urls = cloud::credential_urls(remote, &repos);
+            for url in &urls {
+                cloud::set_credential(url, &helper)?;
+            }
+            note(&format!("{token_env} is used for: {}", urls.join(", ")));
+        }
+        let exe = std::env::current_exe().context("Could not find the running librarian binary")?;
+        let out = Command::new(&exe).arg("sync").output().context("Could not run `librarian sync`")?;
+        note(&format!("sync:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+        let code = out.status.code().unwrap_or(1);
+        if code == 1 {
+            bail!("`librarian sync` failed");
+        }
+        Ok(code)
+    })();
+
+    match result {
+        Ok(code) => {
+            let mut line = match &updated_from {
+                Some(from) => format!("librarian: updated {from} -> {}, skills synced", self_update::CURRENT),
+                None => "librarian: skills synced".to_string(),
+            };
+            if code == 2 {
+                line.push_str(" (an edited copy was left alone: run `librarian doctor`)");
+            }
+            println!("{line}");
+        }
+        Err(e) => {
+            note(&format!("failed: {e:#}"));
+            let first = format!("{e:#}").lines().next().unwrap_or_default().chars().take(200).collect::<String>();
+            println!("librarian: setup failed ({first}), see {}", log_path.display());
+        }
+    }
+    drop(log);
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(out) = Command::new(exe).args(["status", "--warn"]).output()
+    {
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, usage_hook: bool, json: bool) -> Result<ExitCode> {

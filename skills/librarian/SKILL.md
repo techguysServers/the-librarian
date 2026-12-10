@@ -51,12 +51,13 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
 | Is usage reporting to Milestone working? | `librarian usage status` |
 | Is librarian up to date? | `librarian self-update --check` |
+| Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>`; the user adds `LIBRARIAN_GITHUB_TOKEN` |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
 Sandbox "Operation not permitted", a file tool refusing to write under `~/.config/librarian`, or a `warn: Claude Code is not set up for librarian`: ask the user to run `librarian claude-settings --apply`; do not retry outside the sandbox or through the shell. Do not pipe `sync`, `update`, `save`, `new`, `adopt`; use `--json`.
 
-A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead.
+A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead (one set up with `librarian cloud setup` updates itself at session start).
 
 In Claude Code cloud only the user sets tokens: never create, store or inject one yourself (no secrets, dummy values or script lines). Pass on the hint `librarian usage status` gives, in two lines. A `librarian.lock` that `sync` changed is normal, not a problem to report. For skills loaded twice, quote `doctor`'s hint; change a source's `targets` only when the user asks.
 

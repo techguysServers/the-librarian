@@ -75,7 +75,7 @@ pub fn releases_base() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASES.to_string())
 }
 
-fn check_disabled() -> bool {
+pub fn check_disabled() -> bool {
     std::env::var(NO_CHECK_ENV).is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
 }
 
