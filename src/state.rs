@@ -17,6 +17,18 @@ pub struct MachineState {
     /// Cached upstream HEAD per git source, used by `status --remote-ttl`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remote_cache: BTreeMap<String, RemoteCacheEntry>,
+    /// The last check for a newer librarian release (see `self_update`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_check: Option<ReleaseCheck>,
+}
+
+/// The newest release seen and when the check ran. A failed check keeps the last `latest` and
+/// still moves `checked_at`, so an offline machine asks again only after the TTL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    pub checked_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +71,7 @@ impl MachineState {
                 version: 1,
                 installed: BTreeMap::new(),
                 remote_cache: BTreeMap::new(),
+                release_check: None,
             });
         }
         let raw = fs::read_to_string(path)

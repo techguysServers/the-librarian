@@ -50,10 +50,13 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
 | How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
 | Is usage reporting to Milestone working? | `librarian usage status` |
+| Is librarian up to date? | `librarian self-update --check` |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
 Sandbox "Operation not permitted", a file tool refusing to write under `~/.config/librarian`, or a `warn: Claude Code is not set up for librarian`: ask the user to run `librarian claude-settings --apply`; do not retry outside the sandbox or through the shell. Do not pipe `sync`, `update`, `save`, `new`, `adopt`; use `--json`.
+
+A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead.
 
 ## Ask first
 

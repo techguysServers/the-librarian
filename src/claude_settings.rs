@@ -49,10 +49,12 @@ pub const USAGE_HOOK_LINE: &str = "librarian usage hook || true";
 pub const EXCLUDED_COMMAND: &str = "librarian *";
 
 /// Commands that only read, plus the everyday ones that write only librarian's own folders and
-/// the CLI folders it manages (they refuse to overwrite edits without `--force`).
+/// the CLI folders it manages (they refuse to overwrite edits without `--force`), and
+/// `self-update`, which replaces the librarian binary with the latest release so an agent can
+/// act on the update notice without a prompt.
 const ALLOW_COMMANDS: &[&str] = &[
     "status", "diff", "doctor", "explain", "stats", "rules", "claude-settings", "sync", "update",
-    "new", "adopt", "save",
+    "new", "adopt", "save", "self-update",
 ];
 
 /// Commands that change which sources are installed, or set up a machine: always ask.
