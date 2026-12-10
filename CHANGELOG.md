@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/techguysServers/the-librarian/compare/v1.3.0...v1.4.0) (2026-12-10)
+
+
+### Features
+
+* report Claude Code token usage to Milestone ([#10](https://github.com/techguysServers/the-librarian/issues/10)) ([f078527](https://github.com/techguysServers/the-librarian/commit/f078527352cab04909957024e67da3f713e2272b))
+
 ## [1.3.0](https://github.com/techguysServers/the-librarian/compare/v1.2.0...v1.3.0) (2026-12-08)
 
 
