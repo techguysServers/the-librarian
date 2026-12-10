@@ -78,7 +78,6 @@ pub fn set_credential(url: &str, helper: &str) -> Result<()> {
 #[cfg(unix)]
 pub fn link_binary(dir: &Path) -> Result<PathBuf> {
     use anyhow::Context;
-    use anyhow::Context;
     let exe = std::env::current_exe().context("Could not find the running librarian binary")?;
     let exe = crate::paths::canonicalize(&exe).unwrap_or(exe);
     let link = dir.join("librarian");
