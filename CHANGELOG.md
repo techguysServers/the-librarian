@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/techguysServers/the-librarian/compare/v1.4.0...v1.5.0) (2026-12-10)
+
+
+### Features
+
+* self-update, and tell the agent when a newer librarian is out ([#12](https://github.com/techguysServers/the-librarian/issues/12)) ([c0da6a0](https://github.com/techguysServers/the-librarian/commit/c0da6a09a7cff3106d8477ac1b20a2c2cac30a1a))
+
 ## [1.4.0](https://github.com/techguysServers/the-librarian/compare/v1.3.0...v1.4.0) (2026-12-10)
 
 
