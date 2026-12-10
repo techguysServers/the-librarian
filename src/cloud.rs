@@ -23,7 +23,8 @@ pub const UPDATED_FROM_ENV: &str = "LIBRARIAN_CLOUD_UPDATED_FROM";
 
 /// The remote goes into a hook command line, so only URL and path characters are allowed.
 pub fn validate_remote(remote: &str) -> Result<()> {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "@:/._~+-%".contains(c);
+    // Windows paths use backslashes (a Linux shell would read them as escapes).
+    let ok = |c: char| c.is_ascii_alphanumeric() || "@:/._~+-%".contains(c) || (cfg!(windows) && c == '\\');
     if remote.is_empty() || !remote.chars().all(ok) || remote.starts_with('-') {
         bail!("--remote '{remote}': expected a git URL or path made of letters, digits and @:/._~+-%");
     }
