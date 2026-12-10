@@ -53,7 +53,18 @@ fn librarian_exe(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("run librarian");
+    // Linux: a binary another test thread just wrote can be briefly "busy" (a child forked
+    // meanwhile still holds the write handle until it execs), so retry that error.
+    let mut tries = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.expect("run librarian"),
+        }
+    };
     if let Some(text) = stdin {
         child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
     }
@@ -1513,7 +1524,6 @@ chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
 #[cfg(unix)]
 #[test]
 fn cloud_session_updates_from_crates_io_in_the_cloud() {
-    use std::os::unix::fs::PermissionsExt;
     const CARGO: &str = r#"#!/bin/sh
 echo "$@" > "$CARGO_ARGS_FILE"
 while [ "$1" != "--root" ]; do shift; done
@@ -1530,8 +1540,16 @@ chmod +x "$2/bin/librarian"
     let exe = installed_copy(home.path());
     let tools = home.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
-    fs::write(tools.join("cargo"), CARGO).unwrap();
-    fs::set_permissions(tools.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child process: a write handle in this process could leak into a child that
+    // another test thread forks, and make running this script fail with "Text file busy".
+    let mut sh = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(tools.join("cargo"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut sh.stdin.take().unwrap(), CARGO.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
     let index = fake::Server::start(|r| match r.path.as_str() {
         "/th/e-/the-librarian" => (200, "{\"vers\":\"1.0.0\",\"yanked\":false}\n{\"vers\":\"99.0.0\",\"yanked\":false}\n".into()),
         _ => (404, "Not Found".into()),
