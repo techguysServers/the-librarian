@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1](https://github.com/techguysServers/the-librarian/compare/v1.6.0...v1.6.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* cloud sessions install and update librarian from crates.io ([#18](https://github.com/techguysServers/the-librarian/issues/18)) ([b8ee280](https://github.com/techguysServers/the-librarian/commit/b8ee2801745815ff94103bf4bd3ab70ac98690ab))
+
 ## [1.6.0](https://github.com/techguysServers/the-librarian/compare/v1.5.1...v1.6.0) (2026-12-10)
 
 
