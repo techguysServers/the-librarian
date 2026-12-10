@@ -287,6 +287,11 @@ pub enum Commands {
         /// Write the missing entries (without it, nothing is written)
         #[arg(long)]
         apply: bool,
+        /// Want the usage-reporting Stop hook even without a usage token: for a Claude Code cloud
+        /// setup script, which cannot read LIBRARIAN_USAGE_TOKEN. The hook does nothing in a
+        /// session without a token
+        #[arg(long)]
+        usage_hook: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

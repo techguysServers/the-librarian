@@ -1116,12 +1116,20 @@ fn usage_connect_in_the_cloud_saves_nothing() {
     let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("CLAUDE_CODE_REMOTE", "true")];
     let (code, out, err) = librarian_with(h, &["usage", "connect", "--token-stdin"], &env, Some(GOOD));
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("set LIBRARIAN_USAGE_TOKEN") && out.contains("librarian claude-settings --apply"), "{out}");
+    assert!(out.contains("set LIBRARIAN_USAGE_TOKEN") && out.contains("librarian claude-settings --apply --usage-hook"), "{out}");
     assert!(!h.join(".local/share/librarian/usage-token").exists());
     assert!(!h.join(".claude/settings.json").exists());
+    // Without a token, both `connect` and `usage status` say where the key comes from and that
+    // the user adds it, so the agent does not improvise.
     let (code, _, err) = librarian_with(h, &["usage", "connect"], &env, None);
     assert_eq!(code, 1);
-    assert!(err.contains("LIBRARIAN_USAGE_TOKEN"), "{err}");
+    for text in ["Connect a cloud environment", "add it as LIBRARIAN_USAGE_TOKEN in this environment's settings", "never put it in a secret"] {
+        assert!(err.contains(text), "{text}: {err}");
+    }
+    let (_, out, _) = librarian_with(h, &["usage", "status", "--json"], &env, None);
+    let status = json_of(&out);
+    let token = status["checks"].as_array().unwrap().iter().find(|c| c["code"] == "usage.token").unwrap();
+    assert!(token["hint"].as_str().unwrap().contains(&format!("Milestone ({}: their team's Settings", server.url)), "{token}");
     usage_fixture(h);
     let (_, out, _) = librarian_with(h, &["usage", "push", "--dry-run", "--json"], &env, None);
     let report = json_of(&out);
@@ -1378,4 +1386,22 @@ fn self_update_reports_an_installer_that_installs_nothing() {
     let (code, _, err) = librarian_exe(&exe, home.path(), &["self-update"], &with(&env, &[]), None);
     assert_eq!(code, 1);
     assert!(err.contains(&format!("reports `librarian {VERSION}` instead of librarian 99.0.0")), "{err}");
+}
+
+#[test]
+fn claude_settings_usage_hook_adds_the_stop_hook_without_a_token() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let (code, out, err) = librarian(h, &["claude-settings", "--apply"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("not wanted, no usage token"), "{out}");
+    let settings = |h: &Path| fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+    assert!(!settings(h).contains("librarian usage hook"));
+    let (code, out, err) = librarian(h, &["claude-settings", "--apply", "--usage-hook"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Stop hook (usage reporting): wanted, --usage-hook"), "{out}");
+    assert!(settings(h).contains("librarian usage hook || true"));
+    let before = settings(h);
+    librarian(h, &["claude-settings", "--apply", "--usage-hook"]);
+    assert_eq!(settings(h), before, "a second run changes nothing");
 }

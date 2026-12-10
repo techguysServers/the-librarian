@@ -107,7 +107,7 @@ fn run() -> Result<ExitCode> {
         Commands::Explain { name, days, json } => cmd_explain(&paths, &name, days, json),
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
         Commands::Rules { target } => cmd_rules(&paths, target),
-        Commands::ClaudeSettings { apply, json } => cmd_claude_settings(&paths, apply, json),
+        Commands::ClaudeSettings { apply, usage_hook, json } => cmd_claude_settings(&paths, apply, usage_hook, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
         Commands::SelfUpdate { check, no_sync, json } => cmd_self_update(&paths, check, no_sync, json),
         Commands::Usage { action } => cmd_usage(&paths, action),
@@ -983,8 +983,8 @@ fn cmd_explain(paths: &LibrarianPaths, name: &str, days: u32, json: bool) -> Res
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, json: bool) -> Result<ExitCode> {
-    let report = claude_settings::run(paths, apply)?;
+fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, usage_hook: bool, json: bool) -> Result<ExitCode> {
+    let report = claude_settings::run(paths, apply, usage_hook)?;
     if json {
         print_json(&report)?;
     } else {
@@ -1155,8 +1155,8 @@ fn cmd_usage_connect(
         t
     } else if setup.remote {
         bail!(
-            "In Claude Code cloud nothing is saved (the container is thrown away), so there is no device code here. Create a usage token in Milestone, set {} in this environment's settings, and check it with `librarian usage connect --token-stdin`",
-            usage_state::TOKEN_ENV
+            "In Claude Code cloud nothing is saved (the container is thrown away), so there is no device code here: {}",
+            usage_state::cloud_token_hint(&setup.endpoint.url)
         );
     } else {
         let code = usage::device_start(&client, &format!("librarian on {}", setup.host))?;
@@ -1173,7 +1173,7 @@ fn cmd_usage_connect(
 
     if setup.remote {
         let instructions = format!(
-            "In Claude Code cloud nothing is saved: set {} in this environment's settings, then run `librarian claude-settings --apply` from the setup script.",
+            "In Claude Code cloud nothing is saved: set {} in this environment's settings. The setup script cannot read that variable, so it adds the Stop hook with `librarian claude-settings --apply --usage-hook`.",
             usage_state::TOKEN_ENV
         );
         if json {

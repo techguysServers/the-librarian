@@ -244,8 +244,18 @@ pub fn run_doctor(
             where_seen.entry(info.name.as_str()).or_default().push((label.as_str(), info));
         }
         let dedupe = first_wins(tool);
+        // Skills a plugin also provides, grouped by the folders that load them: a plugin that
+        // duplicates a whole source is one finding, not one per skill.
+        let mut from_plugin: BTreeMap<Vec<&str>, Vec<&str>> = BTreeMap::new();
         for (name, copies) in where_seen.iter().filter(|(_, c)| c.len() > 1) {
             let labels: Vec<&str> = copies.iter().map(|(l, _)| *l).collect();
+            if !dedupe && labels.iter().any(|l| l.starts_with("plugin ")) {
+                let mut key = labels.clone();
+                key.sort_unstable();
+                key.dedup();
+                from_plugin.entry(key).or_default().push(*name);
+                continue;
+            }
             if !dedupe {
                 out.push(Severity::Warn, "readers.duplicate", *name, Some(tool),
                     format!("{tool} loads this skill {} times: {}", labels.len(), labels.join(", ")),
@@ -261,6 +271,17 @@ pub fn run_doctor(
                     format!("{tool} uses the copy in {}; the different copy in {} is ignored", labels[0], labels[1..].join(", ")),
                     Some("delete the copy you do not want, so edits land where the CLI reads".into()));
             }
+        }
+        for (labels, names) in &from_plugin {
+            let plugins: Vec<&str> = labels.iter().filter_map(|l| l.strip_prefix("plugin ")).collect();
+            let shown = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+            let more = if names.len() > 8 { format!(" and {} more", names.len() - 8) } else { String::new() };
+            let what = if names.len() == 1 { "1 skill".to_string() } else { format!("{} skills", names.len()) };
+            out.push(Severity::Warn, "readers.duplicate", plugins.join(", "), Some(tool),
+                format!("{tool} loads {what} more than once, from {}: {shown}{more}", labels.join(" and ")),
+                Some(format!(
+                    "keep one copy: remove the plugin in Claude Code (`/plugin`; a plugin your organization installs through managed settings can only be removed there, by an admin), or stop installing the other copies (for a librarian source, leave {tool} out of its `targets`). Two listings cost context twice and can disagree"
+                )));
         }
         let active: Vec<(&str, &SkillInfo)> = where_seen
             .values()
@@ -606,7 +627,9 @@ pub fn usage_checks(paths: &LibrarianPaths, config: &crate::config::UsageConfig,
     let token = state::find_token(paths);
     let st = state::UsageState::load(paths);
     let mut out = Vec::new();
-    let connect = Some("`librarian usage connect`");
+    // In Claude Code cloud `connect` saves nothing: the token goes in the environment's variables.
+    let cloud_hint = setup.remote.then(|| state::cloud_token_hint(&setup.endpoint.url));
+    let connect = Some(cloud_hint.as_deref().unwrap_or("`librarian usage connect`"));
 
     let me = network.then(|| setup.client().me(token.as_ref().map_or("", |t| t.value.as_str())));
     let source = setup.endpoint.source.describe();
