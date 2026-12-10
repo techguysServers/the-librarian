@@ -100,6 +100,26 @@ pub struct Config {
     pub defaults: Defaults,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    /// `[usage]`: token usage reporting to Milestone (`librarian usage`).
+    #[serde(default, skip_serializing_if = "UsageConfig::is_empty")]
+    pub usage: UsageConfig,
+}
+
+/// `[usage]` in librarian.toml. Optional, like each of its keys.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageConfig {
+    /// Repo globs (`owner/name`, `*` matches anything) whose sessions are never sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Milestone URL, for a team that points at another deployment (staging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+impl UsageConfig {
+    pub fn is_empty(&self) -> bool {
+        self.exclude.is_empty() && self.endpoint.is_none()
+    }
 }
 
 fn default_version() -> u32 {
@@ -157,7 +177,8 @@ pub struct SourceConfig {
 }
 
 /// Keys `librarian.toml` reads, per table. Anything else is reported by [`unknown_keys`].
-const TOP_KEYS: &[&str] = &["version", "defaults", "sources"];
+const TOP_KEYS: &[&str] = &["version", "defaults", "sources", "usage"];
+const USAGE_KEYS: &[&str] = &["exclude", "endpoint"];
 const DEFAULTS_KEYS: &[&str] = &["targets"];
 const SOURCE_KEYS: &[&str] =
     &["name", "repo", "path", "ref", "plugins", "skills", "targets", "commands", "rules"];
@@ -196,6 +217,7 @@ impl UnknownKey {
         match self.table.as_str() {
             "" => "at the top level".to_string(),
             "defaults" => "in [defaults]".to_string(),
+            "usage" => "in [usage]".to_string(),
             t => format!("in source '{}'", t.strip_prefix("sources.").unwrap_or(t)),
         }
     }
@@ -241,6 +263,9 @@ pub fn unknown_keys(raw: &str) -> Vec<UnknownKey> {
     check(String::new(), root, TOP_KEYS);
     if let Some(defaults) = root.get("defaults").and_then(|i| i.as_table_like()) {
         check("defaults".into(), defaults, DEFAULTS_KEYS);
+    }
+    if let Some(usage) = root.get("usage").and_then(|i| i.as_table_like()) {
+        check("usage".into(), usage, USAGE_KEYS);
     }
     let sources: Vec<&dyn toml_edit::TableLike> = match root.get("sources") {
         Some(toml_edit::Item::ArrayOfTables(aot)) => {
@@ -401,6 +426,7 @@ impl Default for Config {
             version: 1,
             defaults: Defaults::default(),
             sources: Vec::new(),
+            usage: UsageConfig::default(),
         }
     }
 }

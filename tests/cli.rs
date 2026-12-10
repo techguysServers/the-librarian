@@ -10,8 +10,16 @@ use tempfile::tempdir;
 use common::{commit_all, create_marketplace, git, write};
 
 fn librarian(home: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_librarian"))
-        .args(args)
+    librarian_with(home, args, &[], None)
+}
+
+/// The binary with extra environment variables and, optionally, text on stdin. Usage-reporting
+/// variables from the developer's own environment never leak in.
+fn librarian_with(home: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> (i32, String, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_librarian"));
+    cmd.args(args)
         .env("LIBRARIAN_HOME", home)
         .env("HOME", home)
         .env("GIT_AUTHOR_NAME", "Test")
@@ -21,8 +29,20 @@ fn librarian(home: &Path, args: &[&str]) -> (i32, String, String) {
         .env("NO_COLOR", "1")
         .env_remove("LIBRARIAN_CONFIG_DIR")
         .env_remove("LIBRARIAN_DATA_DIR")
-        .output()
-        .expect("run librarian");
+        .env_remove("LIBRARIAN_USAGE_TOKEN")
+        .env_remove("LIBRARIAN_MILESTONE_URL")
+        .env_remove("CLAUDE_CODE_REMOTE")
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("run librarian");
+    if let Some(text) = stdin {
+        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().expect("run librarian");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -604,4 +624,567 @@ fn worktree_add_list_remove_for_git_source_and_item() {
     let (code, _, err) = librarian(h, &["worktree", "add", "mine", "papercut/nope"]);
     assert_eq!(code, 1);
     assert!(err.contains("local source 'personal'"), "{err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Usage reporting (`librarian usage`), against a fake Milestone on 127.0.0.1. Never the real one.
+
+mod fake {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug)]
+    pub struct Req {
+        pub method: String,
+        pub path: String,
+        pub auth: String,
+        pub body: String,
+    }
+
+    /// A one-thread HTTP/1.1 server: every request goes to `handler`, which returns the status
+    /// and the JSON body. Requests are recorded.
+    pub struct Server {
+        pub url: String,
+        pub requests: Arc<Mutex<Vec<Req>>>,
+    }
+
+    impl Server {
+        pub fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&Req) -> (u16, String) + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let log = requests.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let (mut len, mut auth) = (0usize, String::new());
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        let (k, v) = h.split_once(':').unwrap_or((h.as_str(), ""));
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_string();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body);
+                    let req = Req { method, path, auth, body: String::from_utf8_lossy(&body).into_owned() };
+                    let (status, resp) = handler(&req);
+                    log.lock().unwrap().push(req);
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self { url, requests }
+        }
+
+        /// Bodies of the pushes received so far.
+        pub fn pushes(&self) -> Vec<serde_json::Value> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/api/agent-usage")
+                .map(|r| serde_json::from_str(&r.body).unwrap())
+                .collect()
+        }
+    }
+}
+
+const GOOD: &str = "mlst_good";
+
+fn me_body(expires_in_days: i64) -> String {
+    let expires = (chrono::Utc::now() + chrono::Duration::days(expires_in_days)).to_rfc3339();
+    serde_json::json!({
+        "v": 1,
+        "user": { "id": "u1", "name": "Ada", "email": "ada@example.com" },
+        "team": { "org_slug": "acme", "team_slug": "core", "name": "Acme" },
+        "token": { "id": "t1", "name": "librarian on test", "scope": "usage", "expires_at": expires },
+    })
+    .to_string()
+}
+
+/// `/me` answers for `mlst_good` only; pushes get `push(n)` for the n-th push (from 0).
+fn milestone<P>(push: P) -> fake::Server
+where
+    P: Fn(usize, &fake::Req) -> (u16, String) + Send + 'static,
+{
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    fake::Server::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/api/agent-usage/me") if r.auth == format!("Bearer {GOOD}") => (200, me_body(365)),
+        ("GET", "/api/agent-usage/me") => (401, r#"{"error":"Invalid token"}"#.into()),
+        ("POST", "/api/agent-usage") if r.auth != format!("Bearer {GOOD}") => (401, r#"{"error":"Invalid token"}"#.into()),
+        ("POST", "/api/agent-usage") => push(count.fetch_add(1, std::sync::atomic::Ordering::SeqCst), r),
+        _ => (404, r#"{"error":"not found"}"#.into()),
+    })
+}
+
+fn accept(unmatched: &[&str]) -> (u16, String) {
+    (200, serde_json::json!({ "v": 1, "accepted_sessions": 1, "unmatched_repos": unmatched }).to_string())
+}
+
+struct UsageFixture {
+    sid: String,
+    other: String,
+    hour0: String,
+    hour1: String,
+    main_file: std::path::PathBuf,
+}
+
+/// Two sessions: one in a git repo (`git@github.com:Acme/App.git`) with a subagent, spanning
+/// two hours; one whose folder no longer exists.
+fn usage_fixture(h: &Path) -> UsageFixture {
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use serde_json::{Value, json};
+    let now = Utc::now().timestamp();
+    let base = DateTime::<Utc>::from_timestamp(now - now.rem_euclid(3600) - 3 * 3600, 0).unwrap();
+    let ts = |min: i64| (base + Duration::minutes(min)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let iso = |min: i64| (base + Duration::minutes(min)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    let work = h.join("work").join("app");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    git(&work, &["remote", "add", "origin", "git@github.com:Acme/App.git"]);
+    let cwd = work.to_string_lossy().to_string();
+
+    let sid = "11111111-aaaa-4bbb-8ccc-000000000001".to_string();
+    let other = "22222222-aaaa-4bbb-8ccc-000000000002".to_string();
+    let line = |sid: &str, cwd: &str, min: i64, extra: Value| {
+        let mut v = json!({ "sessionId": sid, "cwd": cwd, "gitBranch": "main", "entrypoint": "t3-code", "version": "2.1.340", "timestamp": ts(min) });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v.to_string()
+    };
+    let user = |content: Value| json!({ "type": "user", "message": { "role": "user", "content": content } });
+    let assistant = |req: &str, model: &str, usage: Value| {
+        json!({ "type": "assistant", "requestId": req, "message": { "id": format!("msg_{req}"), "model": model, "usage": usage } })
+    };
+    let opus = "claude-opus-5-5";
+    let main_lines = [
+        line(&sid, &cwd, 1, user(json!("build the thing"))),
+        // One request written twice: the last line wins.
+        line(&sid, &cwd, 2, assistant("req_1", opus, json!({ "input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 300, "cache_creation": { "ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 200 } }))),
+        line(&sid, &cwd, 3, assistant("req_1", opus, json!({ "input_tokens": 10, "output_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 300, "cache_creation": { "ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 200 } }))),
+        line(&sid, &cwd, 4, user(json!([{ "type": "tool_result", "content": "ok" }]))),
+        line(&sid, &cwd, 5, assistant("req_2", "<synthetic>", json!({ "input_tokens": 9, "output_tokens": 9 }))),
+        line(&sid, &cwd, 6, assistant("req_3", opus, json!({ "input_tokens": 0, "output_tokens": 0 }))),
+        line(&sid, &cwd, 7, json!({ "type": "user", "isMeta": true, "message": { "content": "meta" } })),
+        "not json at all".to_string(),
+        line(&sid, &cwd, 65, user(json!([{ "type": "text", "text": "and now this" }]))),
+        line(&sid, &cwd, 66, assistant("req_4", opus, json!({ "input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 7, "server_tool_use": { "web_search_requests": 1 } }))),
+    ];
+    let dir = h.join(".claude/projects/-work-app");
+    let main_file = dir.join(format!("{sid}.jsonl"));
+    write(&main_file, &(main_lines.join("\n") + "\n"));
+    let sub = |min: i64, v: Value| {
+        let mut v = v;
+        v["isSidechain"] = json!(true);
+        line(&sid, &cwd, min, v)
+    };
+    let sub_lines = [
+        sub(10, user(json!("subagent prompt, not a turn"))),
+        sub(11, assistant("req_5", "claude-haiku-5-5", json!({ "input_tokens": 3, "output_tokens": 4 }))),
+    ];
+    write(&dir.join(&sid).join("subagents").join("agent-a1.jsonl"), &(sub_lines.join("\n") + "\n"));
+
+    let gone = "/nonexistent-librarian-test/elsewhere";
+    let other_lines = [
+        line(&other, gone, 20, user(json!("hi"))),
+        line(&other, gone, 21, assistant("req_9", opus, json!({ "input_tokens": 5, "output_tokens": 6 }))),
+    ];
+    write(&h.join(".claude/projects/-elsewhere").join(format!("{other}.jsonl")), &(other_lines.join("\n") + "\n"));
+    UsageFixture { sid, other, hour0: iso(0), hour1: iso(60), main_file }
+}
+
+fn json_of(out: &str) -> serde_json::Value {
+    serde_json::from_str(out).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
+fn session<'a>(payload: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    payload["sessions"].as_array().unwrap().iter().find(|s| s["session_id"] == id).unwrap_or_else(|| panic!("no session {id}"))
+}
+
+#[test]
+fn usage_dry_run_builds_the_payload_without_a_token_or_network() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let fx = usage_fixture(h);
+    let (code, out, err) = librarian_with(h, &["usage", "push", "--dry-run", "--json"], &[("LIBRARIAN_MILESTONE_URL", "http://127.0.0.1:1")], None);
+    assert_eq!(code, 0, "{err}");
+    let report = json_of(&out);
+    assert_eq!(report["sent"], 2);
+    let payload = &report["payloads"][0];
+    assert_eq!(payload["v"], 1);
+    assert_eq!(payload["client"]["name"], "librarian");
+    assert_eq!(payload["remote"], false);
+    let s = session(payload, &fx.sid);
+    assert_eq!(s["tool"], "claude-code");
+    assert_eq!(s["repo"], "acme/app");
+    assert_eq!(s["folder"], "app");
+    assert_eq!(s["branch"], "main");
+    assert_eq!(s["entrypoint"], "t3-code");
+    assert_eq!(s["tool_version"], "2.1.340");
+    assert!(!out.contains("/work/app") && !out.contains("build the thing"), "no paths or prompts in the payload");
+    let usage = s["usage"].as_array().unwrap();
+    assert_eq!(usage.len(), 3, "{usage:#?}");
+    let bucket = |hour: &str, agent: &str| usage.iter().find(|u| u["hour"] == hour && u["agent"] == agent).unwrap();
+    let main0 = bucket(&fx.hour0, "main");
+    assert_eq!((main0["requests"].as_u64(), main0["output"].as_u64()), (Some(1), Some(50)), "deduped by requestId, last line wins");
+    assert_eq!((main0["cache_write_5m"].as_u64(), main0["cache_write_1h"].as_u64(), main0["cache_read"].as_u64()), (Some(100), Some(200), Some(1000)));
+    let sub = bucket(&fx.hour0, "subagent");
+    assert_eq!((sub["model"].as_str(), sub["input"].as_u64()), (Some("claude-haiku-5-5"), Some(3)), "subagent counted under its parent");
+    let main1 = bucket(&fx.hour1, "main");
+    assert_eq!((main1["cache_write_5m"].as_u64(), main1["web_searches"].as_u64()), (Some(7), Some(1)), "no breakdown: 5m");
+    assert!(main1["first_at"].as_str().unwrap() >= fx.hour1.as_str());
+    let turns: Vec<(String, u64)> = s["activity"].as_array().unwrap().iter().map(|a| (a["hour"].as_str().unwrap().to_string(), a["turns"].as_u64().unwrap())).collect();
+    assert_eq!(turns, vec![(fx.hour0.clone(), 1), (fx.hour1.clone(), 1)], "typed prompts only");
+    let o = session(payload, &fx.other);
+    assert_eq!((o["repo"].is_null(), o["folder"].as_str()), (true, Some("elsewhere")), "missing folder: no repo");
+    // Nothing written, nothing sent.
+    assert!(!h.join(".local/share/librarian/usage-state.json").exists());
+
+    // Excluded repos are dropped on the machine.
+    write(&h.join(".config/librarian/librarian.toml"), "version = 1\n\n[usage]\nexclude = [\"ACME/*\"]\n");
+    let (code, out, err) = librarian_with(h, &["usage", "push", "--dry-run", "--json"], &[], None);
+    assert_eq!(code, 0, "{err}");
+    let report = json_of(&out);
+    assert_eq!((report["sent"].as_u64(), report["excluded"].as_u64()), (Some(1), Some(1)));
+    assert!(!out.contains("acme/app"));
+    let (_, out, _) = librarian_with(h, &["usage", "show", "--json"], &[], None);
+    assert_eq!(json_of(&out)["excluded_sessions"], 1);
+}
+
+#[test]
+fn usage_show_totals_locally() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    usage_fixture(h);
+    let (code, out, err) = librarian_with(h, &["usage", "show", "--by", "model", "--json"], &[], None);
+    assert_eq!(code, 0, "{err}");
+    let report = json_of(&out);
+    assert_eq!(report["total"]["requests"], 4);
+    assert_eq!(report["total"]["sessions"], 2);
+    let opus = report["rows"].as_array().unwrap().iter().find(|r| r["key"] == "claude-opus-5-5").unwrap();
+    assert_eq!(opus["output"], 58);
+    let (_, out, _) = librarian_with(h, &["usage", "show", "--by", "env"], &[], None);
+    assert!(out.contains("t3-code") && out.contains("Turns"), "{out}");
+    let (_, out, _) = librarian_with(h, &["usage", "show", "--by", "repo", "--json"], &[], None);
+    let keys: Vec<String> = json_of(&out)["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect();
+    assert!(keys.contains(&"acme/app".to_string()), "{keys:?}");
+    assert_eq!(json_of(&out)["total"]["turns"], 3);
+}
+
+#[test]
+fn usage_connect_push_status_and_disconnect() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let fx = usage_fixture(h);
+    // Someone else's Stop hook stays through connect and disconnect.
+    write(&h.join(".claude/settings.json"), r#"{ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }] } }"#);
+    let server = milestone(|_, _| accept(&["acme/app"]));
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str())];
+
+    let (code, _, _) = librarian_with(h, &["claude-settings"], &env, None);
+    assert_eq!(code, 0);
+    let (_, out, _) = librarian_with(h, &["claude-settings"], &env, None);
+    assert!(out.contains("Stop hook (usage reporting): not wanted, no usage token (librarian usage connect)"), "{out}");
+
+    let (code, _, err) = librarian_with(h, &["usage", "connect", "--token-stdin"], &env, Some("mlst_bad\n"));
+    assert_eq!(code, 1);
+    assert!(err.contains("rejected"), "{err}");
+    let token_file = h.join(".local/share/librarian/usage-token");
+    assert!(!token_file.exists());
+
+    let (code, out, err) = librarian_with(h, &["usage", "connect", "--token-stdin", "--name", "laptop"], &env, Some(&format!("{GOOD}\n")));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Ada") && out.contains("Acme"), "{out}");
+    assert_eq!(fs::read_to_string(&token_file).unwrap().trim(), GOOD);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&token_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let settings = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("librarian usage hook") && settings.contains("say done"), "{settings}");
+    let pushes = server.pushes();
+    assert_eq!(pushes.len(), 1, "backfill");
+    assert_eq!(pushes[0]["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(pushes[0]["host"], "laptop");
+
+    // Only changed sessions are sent.
+    let (code, out, err) = librarian_with(h, &["usage", "push"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(server.pushes().len(), 1, "nothing changed: {out}");
+    let mut text = fs::read_to_string(&fx.main_file).unwrap();
+    let last = text.lines().last().unwrap().replace("req_4", "req_6");
+    text.push_str(&last);
+    text.push('\n');
+    fs::write(&fx.main_file, text).unwrap();
+    let (code, out, err) = librarian_with(h, &["usage", "push", "--json"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    let pushes = server.pushes();
+    assert_eq!(pushes.len(), 2);
+    let sent = pushes[1]["sessions"].as_array().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["session_id"], fx.sid.as_str());
+    assert_eq!(json_of(&out)["unmatched_repos"][0], "acme/app");
+
+    let (code, out, _) = librarian_with(h, &["usage", "status", "--json", "--check"], &env, None);
+    assert_eq!(code, 0, "{out}");
+    let status = json_of(&out);
+    let check = |code: &str| status["checks"].as_array().unwrap().iter().find(|c| c["code"] == code).unwrap().clone();
+    for code in ["usage.endpoint", "usage.token", "usage.identity", "usage.version", "usage.hook", "usage.backlog", "usage.environment"] {
+        assert_eq!(check(code)["status"], "ok", "{code}: {out}");
+    }
+    assert!(check("usage.endpoint")["message"].as_str().unwrap().contains("LIBRARIAN_MILESTONE_URL"));
+    assert!(check("usage.identity")["message"].as_str().unwrap().contains("Ada"));
+    assert_eq!(check("usage.repos")["status"], "warn");
+    assert!(check("usage.environment")["message"].as_str().unwrap().contains("host laptop"));
+
+    let (_, out, _) = librarian_with(h, &["claude-settings", "--json"], &env, None);
+    let cs = json_of(&out);
+    assert_eq!(cs["usage_hook"]["wanted"], true);
+    assert!(cs["usage_hook"]["reason"].as_str().unwrap().contains("usage-token"), "{out}");
+    let (_, out, _) = librarian_with(h, &["claude-settings"], &[("LIBRARIAN_USAGE_TOKEN", "x")], None);
+    assert!(out.contains("Stop hook (usage reporting): wanted, a usage token is set (LIBRARIAN_USAGE_TOKEN)"), "{out}");
+
+    let (code, out, _) = librarian_with(h, &["usage", "disconnect", "--json"], &env, None);
+    assert_eq!(code, 0);
+    let d = json_of(&out);
+    assert_eq!((d["token_deleted"].as_bool(), d["hook_removed"].as_bool()), (Some(true), Some(true)));
+    assert!(!token_file.exists() && !h.join(".local/share/librarian/usage.json").exists());
+    let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap();
+    let stop = serde_json::to_string(&settings["hooks"]["Stop"]).unwrap();
+    assert!(stop.contains("say done") && !stop.contains("librarian usage hook"), "{stop}");
+    let (_, out, _) = librarian_with(h, &["claude-settings"], &env, None);
+    assert!(out.contains("not wanted, no usage token"), "{out}");
+    let (code, _, err) = librarian_with(h, &["usage", "push"], &env, None);
+    assert_eq!(code, 1);
+    assert!(err.contains("Not connected"), "{err}");
+}
+
+#[test]
+fn usage_push_failures_are_retried_and_errors_are_reported() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    usage_fixture(h);
+    // The env var beats the token file.
+    write(&h.join(".local/share/librarian/usage-token"), "mlst_file\n");
+    let server = milestone(|n, _| match n {
+        0 => (422, r#"{"error":"sessions[0].usage[0].model is too long"}"#.into()),
+        1 => accept(&[]),
+        _ => (426, r#"{"error":"This version of librarian is too old for Milestone. Update it: run the install command again.","min_version":1}"#.into()),
+    });
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", GOOD)];
+
+    // Transcripts last written two hours ago: a session not accepted since is "waiting".
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    for e in walkdir::WalkDir::new(h.join(".claude/projects")).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+        fs::File::options().write(true).open(e.path()).unwrap().set_modified(two_hours_ago).unwrap();
+    }
+    let (code, out, _) = librarian_with(h, &["usage", "push"], &env, None);
+    assert_eq!(code, 1);
+    assert!(out.contains("model is too long"), "{out}");
+    let (_, out, _) = librarian_with(h, &["usage", "status", "--json"], &env, None);
+    let backlog = json_of(&out)["checks"].as_array().unwrap().iter().find(|c| c["code"] == "usage.backlog").unwrap().clone();
+    assert_eq!(backlog["status"], "warn", "{out}");
+    let message = backlog["message"].as_str().unwrap();
+    assert!(message.starts_with("2 session(s)") && message.contains("model is too long"), "{message}");
+
+    let (code, out, err) = librarian_with(h, &["usage", "push", "--json"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(json_of(&out)["accepted"], 2, "retried: {out}");
+    let (_, out, _) = librarian_with(h, &["usage", "status", "--json"], &env, None);
+    assert!(out.contains("no session waiting"), "{out}");
+
+    // 426 surfaces the server's message.
+    let (code, out, _) = librarian_with(h, &["usage", "push", "--session", "11111111-aaaa-4bbb-8ccc-000000000001"], &env, None);
+    assert_eq!(code, 0, "unchanged session: nothing to send: {out}");
+    let state = h.join(".local/share/librarian/usage-state.json");
+    fs::remove_file(&state).unwrap();
+    let (code, out, _) = librarian_with(h, &["usage", "push"], &env, None);
+    assert_eq!(code, 1);
+    assert!(out.contains("too old for Milestone. Update it"), "{out}");
+    let (code, out, _) = librarian_with(h, &["usage", "status", "--check"], &env, None);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("usage.version") && out.contains("too old for Milestone"), "{out}");
+
+    // A token Milestone rejects.
+    let (code, out, _) = librarian_with(h, &["usage", "push"], &[("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", "mlst_revoked")], None);
+    assert_eq!(code, 1);
+    assert!(out.contains("rejected the token (401)"), "{out}");
+    let (code, out, _) = librarian_with(h, &["usage", "status", "--check"], &[("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", "mlst_revoked")], None);
+    assert_eq!(code, 1);
+    assert!(out.contains("rejected the token"), "{out}");
+    let (code, out, _) = librarian_with(h, &["usage", "status", "--check"], &[("LIBRARIAN_MILESTONE_URL", "http://127.0.0.1:1")], None);
+    assert_eq!(code, 1);
+    assert!(out.contains("unreachable"), "{out}");
+}
+
+#[test]
+fn usage_connect_with_a_device_code() {
+    for (outcome, expect_code, expect) in [("approved", 0, "connected"), ("denied", 1, "denied"), ("expired", 1, "expired")] {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let server = fake::Server::start(move |r| match r.path.as_str() {
+            "/api/agent-usage/device" => (200, serde_json::json!({
+                "device_code": "d".repeat(43), "user_code": "BCDF-GHJK",
+                "verification_uri": "http://milestone.test/connect",
+                "verification_uri_complete": "http://milestone.test/connect?code=BCDF-GHJK",
+                "interval": 0, "expires_in": 600,
+            }).to_string()),
+            "/api/agent-usage/device/token" => {
+                if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    (200, r#"{"status":"pending"}"#.into())
+                } else if outcome == "approved" {
+                    (200, format!(r#"{{"status":"approved","token":"{GOOD}"}}"#))
+                } else {
+                    (200, format!(r#"{{"status":"{outcome}"}}"#))
+                }
+            }
+            "/api/agent-usage/me" if r.auth == format!("Bearer {GOOD}") => (200, me_body(365)),
+            _ => (404, "{}".into()),
+        });
+        let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str())];
+        let (code, out, err) = librarian_with(h, &["usage", "connect", "--no-backfill", "--json", "--name", "box"], &env, None);
+        assert_eq!(code, expect_code, "{outcome}: {out}{err}");
+        assert!(err.contains("Open http://milestone.test/connect?code=BCDF-GHJK to approve this machine (code BCDF-GHJK). Waiting…"), "{err}");
+        let first = json_of(out.lines().next().unwrap());
+        assert_eq!(first["device"]["user_code"], "BCDF-GHJK");
+        assert!(first["device"].get("device_code").is_none(), "the secret is not printed");
+        let device = server.requests.lock().unwrap().iter().find(|r| r.path == "/api/agent-usage/device").unwrap().body.clone();
+        assert_eq!(json_of(&device)["name"], "librarian on box");
+        let token_file = h.join(".local/share/librarian/usage-token");
+        if outcome == "approved" {
+            let last = json_of(out.lines().last().unwrap());
+            assert_eq!(last["event"], expect);
+            assert_eq!(fs::read_to_string(&token_file).unwrap().trim(), GOOD);
+        } else {
+            assert!(err.contains(expect), "{err}");
+            assert!(!token_file.exists());
+        }
+    }
+}
+
+#[test]
+fn usage_connect_in_the_cloud_saves_nothing() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let server = milestone(|_, _| accept(&[]));
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("CLAUDE_CODE_REMOTE", "true")];
+    let (code, out, err) = librarian_with(h, &["usage", "connect", "--token-stdin"], &env, Some(GOOD));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("set LIBRARIAN_USAGE_TOKEN") && out.contains("librarian claude-settings --apply"), "{out}");
+    assert!(!h.join(".local/share/librarian/usage-token").exists());
+    assert!(!h.join(".claude/settings.json").exists());
+    let (code, _, err) = librarian_with(h, &["usage", "connect"], &env, None);
+    assert_eq!(code, 1);
+    assert!(err.contains("LIBRARIAN_USAGE_TOKEN"), "{err}");
+    usage_fixture(h);
+    let (_, out, _) = librarian_with(h, &["usage", "push", "--dry-run", "--json"], &env, None);
+    let report = json_of(&out);
+    assert_eq!((report["payloads"][0]["host"].as_str(), report["payloads"][0]["remote"].as_bool()), (Some("cloud"), Some(true)));
+}
+
+#[test]
+fn usage_endpoint_precedence() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let endpoint = |env: &[(&str, &str)]| {
+        let (_, out, err) = librarian_with(h, &["usage", "push", "--dry-run", "--json"], env, None);
+        json_of(&out)["endpoint"].as_str().unwrap_or_else(|| panic!("{err}")).to_string()
+    };
+    assert_eq!(endpoint(&[]), "https://app.groupmilestones.com");
+    write(&h.join(".config/librarian/librarian.toml"), "version = 1\n[usage]\nendpoint = \"https://toml.example/\"\n");
+    assert_eq!(endpoint(&[]), "https://toml.example");
+    write(&h.join(".local/share/librarian/usage.json"), r#"{ "endpoint": "https://machine.example" }"#);
+    assert_eq!(endpoint(&[]), "https://machine.example");
+    assert_eq!(endpoint(&[("LIBRARIAN_MILESTONE_URL", "http://localhost:3000")]), "http://localhost:3000");
+    let (_, _, err) = librarian_with(h, &["doctor"], &[], None);
+    assert!(!err.contains("unknown key"), "[usage] is a known table: {err}");
+}
+
+#[test]
+fn usage_hook_never_fails_and_pushes_the_backlog() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let fx = usage_fixture(h);
+    let hook_json = format!(r#"{{"session_id":"{}","transcript_path":"x","hook_event_name":"Stop"}}"#, fx.sid);
+    for (stdin, env) in [
+        ("not json", vec![("LIBRARIAN_USAGE_TOKEN", GOOD)]),
+        (hook_json.as_str(), vec![]),
+        (hook_json.as_str(), vec![("LIBRARIAN_USAGE_TOKEN", GOOD), ("LIBRARIAN_MILESTONE_URL", "http://127.0.0.1:1")]),
+        (hook_json.as_str(), vec![("LIBRARIAN_HOME", "")]),
+    ] {
+        let start = std::time::Instant::now();
+        let (code, out, err) = librarian_with(h, &["usage", "hook"], &env, Some(stdin));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{stdin} {env:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "the hook returns at once");
+    }
+
+    let server = milestone(|_, _| accept(&[]));
+    let env = [("LIBRARIAN_USAGE_TOKEN", GOOD), ("LIBRARIAN_MILESTONE_URL", server.url.as_str())];
+    let (code, out, err) = librarian_with(h, &["usage", "hook"], &env, Some(&hook_json));
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while server.pushes().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let pushes = server.pushes();
+    assert_eq!(pushes.len(), 1, "the detached push reached Milestone");
+    let ids: Vec<&str> = pushes[0]["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&fx.sid.as_str()) && ids.len() == 2, "every unsent session, not only the hook's: {ids:?}");
+    // Let the detached push finish writing its state before the temp folder goes.
+    let state = h.join(".local/share/librarian/usage-state.json");
+    while !state.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn doctor_reports_usage_only_when_relevant() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    assert_eq!(librarian(h, &["init"]).0, 0);
+    let usage_findings = |env: &[(&str, &str)]| -> Vec<(String, String)> {
+        let (_, out, _) = librarian_with(h, &["doctor", "--json"], env, None);
+        json_of(&out)["findings"].as_array().unwrap().iter()
+            .filter(|f| f["code"].as_str().unwrap().starts_with("usage"))
+            .map(|f| (f["code"].as_str().unwrap().to_string(), f["severity"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    assert!(usage_findings(&[]).is_empty(), "no Claude Code here: nothing about usage");
+    usage_fixture(h);
+    assert_eq!(usage_findings(&[]), vec![("usage.not-connected".to_string(), "info".to_string())]);
+    let (code, out, _) = librarian_with(h, &["doctor"], &[], None);
+    assert_eq!(code, 0);
+    assert!(out.contains("usage: not connected"), "{out}");
+
+    // A token without the Stop hook fails; sessions never pushed are waiting (once over an hour old).
+    let found = usage_findings(&[("LIBRARIAN_USAGE_TOKEN", GOOD)]);
+    assert!(found.contains(&("usage.hook".to_string(), "error".to_string())), "{found:?}");
+    assert!(!found.iter().any(|(c, _)| c == "usage.endpoint"), "offline: no network checks {found:?}");
 }

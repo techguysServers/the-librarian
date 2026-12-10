@@ -592,6 +592,7 @@ pub fn print_claude_settings(report: &crate::claude_settings::Report) {
         println!("{}", "Already present:".bold());
         print(&report.present);
     }
+    println!("\n{}", report.usage_hook.line());
     if let Some(bak) = &report.backup {
         println!("\nBackup of the previous file: {}", bak.display());
     }
@@ -692,6 +693,116 @@ pub fn print_worktree_removed(w: &WorktreeRemoved) {
         branch,
         w.path.display()
     );
+}
+
+/// `1234567` -> `1,234,567`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn print_usage_push(report: &crate::usage::PushReport) {
+    if report.sessions_read == 0 && report.errors.is_empty() {
+        println!("{} nothing changed since the last push.", "ok".green().bold());
+        return;
+    }
+    let mut parts = vec![format!("{} sent", report.sent), format!("{} accepted", report.accepted)];
+    if report.unchanged > 0 {
+        parts.push(format!("{} unchanged", report.unchanged));
+    }
+    if report.excluded > 0 {
+        parts.push(format!("{} excluded", report.excluded));
+    }
+    if report.failed > 0 {
+        parts.push(format!("{} failed", report.failed));
+    }
+    println!("Sessions: {} ({}).", parts.join(", "), report.endpoint);
+    if !report.unmatched_repos.is_empty() {
+        println!(
+            "{} no Milestone project lists {}; add it to the project's GitHub repos in Milestone",
+            "warn:".yellow().bold(),
+            report.unmatched_repos.join(", ")
+        );
+    }
+    for e in &report.errors {
+        println!("{} {e}", "error:".red().bold());
+    }
+}
+
+pub fn print_usage_checks(checks: &[crate::doctor::UsageCheck]) {
+    use crate::doctor::CheckStatus;
+    let width = checks.iter().map(|c| c.code.len()).max().unwrap_or(0);
+    for c in checks {
+        let status = match c.status {
+            CheckStatus::Ok => "ok  ".green().bold(),
+            CheckStatus::Warn => "warn".yellow().bold(),
+            CheckStatus::Fail => "FAIL".red().bold(),
+            CheckStatus::Skip => "skip".dimmed(),
+        };
+        println!("{status} {:width$}  {}", c.code, c.message);
+        if let Some(h) = &c.hint {
+            println!("     {:width$}  {} {}", "", "->".dimmed(), h.dimmed());
+        }
+    }
+}
+
+pub fn print_usage_show(report: &crate::usage::ShowReport) {
+    use crate::usage::ShowBy;
+    if report.rows.is_empty() {
+        println!("No Claude Code usage since {}.", report.since.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"));
+        return;
+    }
+    let first = match report.by {
+        ShowBy::Day => "Day",
+        ShowBy::Repo => "Repo",
+        ShowBy::Env => "Environment",
+        ShowBy::Model => "Model",
+        ShowBy::Session => "Session",
+    };
+    let with_turns = report.by != ShowBy::Model;
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL_CONDENSED).set_content_arrangement(ContentArrangement::Dynamic);
+    let mut header = vec![first, "Sessions", "Requests", "Input", "Output", "Cache write", "Cache read", "Total"];
+    if with_turns {
+        header.push("Turns");
+    }
+    table.set_header(header);
+    let row = |r: &crate::usage::ShowRow| {
+        let mut cells = vec![
+            Cell::new(&r.key),
+            Cell::new(r.sessions),
+            Cell::new(thousands(r.requests)),
+            Cell::new(thousands(r.tokens.input)),
+            Cell::new(thousands(r.tokens.output)),
+            Cell::new(thousands(r.tokens.cache_write_5m + r.tokens.cache_write_1h)),
+            Cell::new(thousands(r.tokens.cache_read)),
+            Cell::new(thousands(r.total)),
+        ];
+        if with_turns {
+            cells.push(Cell::new(r.turns.unwrap_or(0)));
+        }
+        cells
+    };
+    for r in &report.rows {
+        table.add_row(row(r));
+    }
+    table.add_row(row(&report.total));
+    println!("{table}");
+    let mut note = format!(
+        "Since {} (local time). Local transcripts only; nothing was sent.",
+        report.since.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+    );
+    if report.excluded_sessions > 0 {
+        note.push_str(&format!(" {} session(s) left out by [usage] exclude.", report.excluded_sessions));
+    }
+    println!("{}", note.dimmed());
 }
 
 #[cfg(test)]

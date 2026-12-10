@@ -24,4 +24,5 @@ pub mod stats;
 pub mod status;
 pub mod sync;
 pub mod translate;
+pub mod usage;
 pub mod worktree;

@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 
 use crate::config::{ArtifactKind, Target};
+use crate::usage::ShowBy;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -279,8 +280,9 @@ pub enum Commands {
     /// ~/.claude/settings.json: the SessionStart hook (`librarian status --warn`), running
     /// librarian outside the Bash sandbox, write access to its data folder, the config folder as
     /// an additional directory (so file tools can edit personal skills), and permission rules
-    /// (everyday commands allowed; add, remove, init, --force and --apply ask first). Only adds
-    /// entries, never changes or removes any; backs the file up first
+    /// (everyday commands allowed; add, remove, init, --force and --apply ask first), and when a
+    /// usage token is found the Stop hook `librarian usage hook`. Only adds entries, never
+    /// changes or removes any; backs the file up first
     ClaudeSettings {
         /// Write the missing entries (without it, nothing is written)
         #[arg(long)]
@@ -294,6 +296,97 @@ pub enum Commands {
     Worktree {
         #[command(subcommand)]
         action: WorktreeAction,
+    },
+
+    /// Report Claude Code token usage to Milestone: connect this machine, push, check, or show
+    /// local totals. Sends counts and session metadata only (never prompts, replies, file paths
+    /// or tool data). Reporting is on exactly when a usage token is found
+    Usage {
+        #[command(subcommand)]
+        action: UsageAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UsageAction {
+    /// Get a token (from stdin, else a device code approved in the browser), check it, save it,
+    /// add the Stop hook to ~/.claude/settings.json and send the last 30 days. Never reads the
+    /// keyboard: the device code is printed on stderr (and with --json as a JSON line on stdout)
+    /// and polled until approved, denied or expired. In Claude Code cloud
+    /// (CLAUDE_CODE_REMOTE=true) nothing is saved: set LIBRARIAN_USAGE_TOKEN in the environment
+    /// instead
+    Connect {
+        /// Read the token from stdin instead of using a device code
+        #[arg(long)]
+        token_stdin: bool,
+        /// Milestone URL to use on this machine (saved in usage.json; LIBRARIAN_MILESTONE_URL
+        /// still wins)
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+        /// Name this machine reports as (default: the hostname, `cloud` in Claude Code cloud)
+        #[arg(long, value_name = "LABEL")]
+        name: Option<String>,
+        /// Do not send the last 30 days after connecting
+        #[arg(long)]
+        no_backfill: bool,
+        /// Output machine-readable JSON (one JSON line per event)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete the token file and the machine file and remove the `librarian usage hook` Stop
+    /// hook (only that entry). Reporting stays on while LIBRARIAN_USAGE_TOKEN is set
+    Disconnect {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send every session whose totals changed since Milestone last accepted it. Exits 1 when
+    /// sending fails
+    Push {
+        /// Only sessions with transcripts modified within DURATION (e.g. `1d`, `12h`)
+        #[arg(long, value_name = "DURATION", default_value = "7d")]
+        since: String,
+        /// Only this session (whatever its age)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Print the payload instead of sending it (no token needed)
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stop hook only: reads the hook JSON on stdin, starts `librarian usage push --session <id>`
+    /// in the background and exits 0 at once, printing nothing. Always exits 0
+    Hook,
+
+    /// Health of usage reporting: endpoint, token, identity, version, Stop hook, unsent
+    /// sessions, unmatched repos, environment. Contacts Milestone
+    Status {
+        /// Exit with status 1 when a check fails
+        #[arg(long)]
+        check: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Local token totals from Claude Code transcripts (no network, no token needed).
+    /// Sessions excluded by `[usage] exclude` are left out
+    Show {
+        /// Window (e.g. `7d`, `24h`): only the hours inside it are counted, even for sessions that
+        /// started earlier (Milestone stores whole sessions)
+        #[arg(long, value_name = "DURATION", default_value = "7d")]
+        since: String,
+        /// Group rows by day (local time), repo, environment (entrypoint), model or session
+        #[arg(long, value_enum, default_value = "day")]
+        by: ShowBy,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 

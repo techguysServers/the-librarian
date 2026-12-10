@@ -122,6 +122,7 @@ fn end_to_end_marketplace_sync_status_drift_update_and_prune() {
 
     let mut config = Config {
         version: 1,
+        usage: Default::default(),
         defaults: Defaults {
             targets: vec![Target::Cursor, Target::Codex, Target::Gemini],
         },
@@ -306,6 +307,7 @@ fn detects_unmanaged_conflict_and_claude_duplicate() {
 
     let config = Config {
         version: 1,
+        usage: Default::default(),
         defaults: Defaults {
             targets: vec![Target::Cursor],
         },
