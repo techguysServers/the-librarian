@@ -202,6 +202,15 @@ pub fn is_remote() -> bool {
     env::var(REMOTE_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
 }
 
+/// How a Claude Code cloud environment gets its token, for hints. The container is thrown away
+/// after each session, so the token can only live in the environment's variables, which only the
+/// user can edit. Agents tend to improvise (secrets, dummy values); this says exactly what to do.
+pub fn cloud_token_hint(endpoint: &str) -> String {
+    format!(
+        "tell the user to get a key in Milestone ({endpoint}: their team's Settings, Connected machines, Connect a cloud environment) and add it as {TOKEN_ENV} in this environment's settings (the cloud environment menu in the title bar, Edit, Environment variables); it applies from the next session. Never ask for the key in chat, and never put it in a secret, script or variable yourself"
+    )
+}
+
 /// `--name` saved by `connect`, else `cloud` in Claude Code cloud, else the hostname.
 pub fn host_name(machine: &Machine) -> String {
     let name = match machine.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {

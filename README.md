@@ -195,10 +195,13 @@ the setup result, so new sessions start with the skills from when it was built; 
 script to rebuild it. That is also how a cloud environment gets a newer librarian: `self-update`
 there would last one session, so the SessionStart line says to rebuild instead.
 
-To report token usage from cloud sessions too, add a Milestone usage token as
-`LIBRARIAN_USAGE_TOKEN` to the environment variables and run `librarian claude-settings --apply`
-in the setup script: with the token set, it adds the Stop hook (see
-[Usage reporting](#usage-reporting-milestone)). Sessions report as host `cloud`.
+To report token usage from cloud sessions too, get a key in Milestone (your team's Settings,
+Connected machines, **Connect a cloud environment**), add it as `LIBRARIAN_USAGE_TOKEN` to the
+environment variables, and end the setup script with `librarian claude-settings --apply
+--usage-hook`. The setup script cannot read the variable, so `--usage-hook` adds the Stop hook
+anyway; it does nothing in a session without the token (see
+[Usage reporting](#usage-reporting-milestone)). Sessions report as host `cloud`. In a cloud
+session, `librarian usage status` and `usage connect` give these steps when the token is missing.
 
 **CI** (GitHub Actions and others): run the same steps with `GH_TOKEN` from a secret.
 
@@ -210,11 +213,11 @@ in the setup script: with the token set, it adds the Stop hook (see
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks). A newer librarian release gets its own line first, telling the agent to run `librarian self-update` |
 | `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |
-| `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice, drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
+| `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice (one warning per plugin that duplicates skills, listing them), drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
-| `librarian claude-settings [--apply]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. See [Claude Code settings](#claude-code-settings) |
+| `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
@@ -241,7 +244,7 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | Key | Adds | Why |
 |---|---|---|
 | `hooks.SessionStart` | `librarian status --warn` (skipped if a hook already runs it) | one warning at session start when something is stale, or when a newer librarian is out |
-| `hooks.Stop` | `librarian usage hook \|\| true`, **only when a usage token is found** (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
+| `hooks.Stop` | `librarian usage hook \|\| true`, **only when a usage token is found** or with `--usage-hook` (skipped if a hook already runs it) | reports each session's token usage to Milestone after every turn ([Usage reporting](#usage-reporting-milestone)) |
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
@@ -335,10 +338,12 @@ from `connect`, else `cloud` in Claude Code cloud (`CLAUDE_CODE_REMOTE=true`), e
 exclude = ["someone/side-project", "eufekt/*"]   # owner/name globs
 ```
 
-**Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Create a
-usage token in Milestone, set it as `LIBRARIAN_USAGE_TOKEN` in the environment's settings
-(`printf %s "$LIBRARIAN_USAGE_TOKEN" | librarian usage connect --token-stdin` checks it), and run
-`librarian claude-settings --apply` from the setup script.
+**Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Get a key
+in Milestone (your team's Settings, Connected machines, **Connect a cloud environment**), set it as
+`LIBRARIAN_USAGE_TOKEN` in the environment's settings (`printf %s "$LIBRARIAN_USAGE_TOKEN" |
+librarian usage connect --token-stdin` checks it), and run `librarian claude-settings --apply
+--usage-hook` from the setup script. When the token is missing in a cloud session, `usage status`
+and `usage connect` give these steps, worded for the agent to pass on.
 
 ## Rules and Cursor
 

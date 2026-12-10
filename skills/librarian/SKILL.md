@@ -58,6 +58,8 @@ Sandbox "Operation not permitted", a file tool refusing to write under `~/.confi
 
 A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead.
 
+In Claude Code cloud only the user sets tokens: never create, store or inject one yourself (no secrets, dummy values or script lines). Pass on the hint `librarian usage status` gives, in two lines. A `librarian.lock` that `sync` changed is normal, not a problem to report. For skills loaded twice, quote `doctor`'s hint; change a source's `targets` only when the user asks.
+
 ## Ask first
 
 Do not run these without the user's go-ahead; they change files in every CLI folder or publish:

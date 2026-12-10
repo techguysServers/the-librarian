@@ -114,9 +114,12 @@ impl UsageHook {
     }
 }
 
-pub fn usage_hook_status(paths: &LibrarianPaths) -> UsageHook {
-    match crate::usage::state::find_token(paths) {
+pub fn usage_hook_status(paths: &LibrarianPaths, forced: bool) -> UsageHook {
+    use crate::usage::state;
+    match state::find_token(paths) {
         Some(t) => UsageHook { wanted: true, reason: format!("a usage token is set ({})", t.origin()) },
+        None if forced => UsageHook { wanted: true, reason: "--usage-hook (it does nothing until a usage token is set)".into() },
+        None if state::is_remote() => UsageHook { wanted: false, reason: format!("no usage token ({} in the environment's settings)", state::TOKEN_ENV) },
         None => UsageHook { wanted: false, reason: "no usage token (librarian usage connect)".into() },
     }
 }
@@ -270,12 +273,13 @@ fn write_settings(file: &Path, root: &Value, created: bool) -> Result<Option<Pat
 }
 
 /// Work out what is missing and, with `apply`, write it. Without `apply` nothing is written.
-pub fn run(paths: &LibrarianPaths, apply: bool) -> Result<Report> {
+/// `usage_hook`: want the usage Stop hook even without a token (`--usage-hook`).
+pub fn run(paths: &LibrarianPaths, apply: bool, usage_hook: bool) -> Result<Report> {
     let file = settings_file(paths);
     let existing = read_settings(&file)?;
     let created = existing.is_none();
     let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
-    let usage_hook = usage_hook_status(paths);
+    let usage_hook = usage_hook_status(paths, usage_hook);
     let (added, present) = merge(&mut root, &data_dir_string(paths), &config_dir_string(paths), usage_hook.wanted)
         .with_context(|| format!("Cannot add librarian's settings to {} (nothing was written)", file.display()))?;
     let changed = !added.is_empty();
@@ -532,7 +536,7 @@ mod tests {
     #[test]
     fn print_only_writes_nothing() {
         let (_home, paths) = setup();
-        let report = run(&paths, false).unwrap();
+        let report = run(&paths, false, false).unwrap();
         assert!(report.changed && report.created && !report.applied);
         assert_eq!(report.added.len(), wanted("x", "y", false).len());
         assert!(!settings_file(&paths).exists());
@@ -541,7 +545,7 @@ mod tests {
     #[test]
     fn adds_everything_to_a_missing_file() {
         let (_home, paths) = setup();
-        let report = run(&paths, true).unwrap();
+        let report = run(&paths, true, false).unwrap();
         assert!(report.created && report.backup.is_none() && report.present.is_empty());
         let s = read(&paths);
         assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], HOOK_COMMAND);
@@ -560,7 +564,7 @@ mod tests {
     fn empty_file_counts_as_empty_settings() {
         let (_home, paths) = setup();
         write(&paths, "\n");
-        let report = run(&paths, true).unwrap();
+        let report = run(&paths, true, false).unwrap();
         assert!(!report.created && report.backup.is_some());
         assert!(read(&paths)["permissions"]["allow"].is_array());
     }
@@ -569,10 +573,10 @@ mod tests {
     fn second_run_is_a_byte_identical_no_op() {
         let (_home, paths) = setup();
         write(&paths, "{\n    \"model\": \"opus\"\n}\n");
-        run(&paths, true).unwrap();
+        run(&paths, true, false).unwrap();
         let first = fs::read(settings_file(&paths)).unwrap();
         let bak = fs::read(backup_file(&settings_file(&paths))).unwrap();
-        let report = run(&paths, true).unwrap();
+        let report = run(&paths, true, false).unwrap();
         assert!(!report.changed && report.added.is_empty() && report.backup.is_none());
         assert_eq!(report.present.len(), wanted("x", "y", false).len());
         assert_eq!(fs::read(settings_file(&paths)).unwrap(), first);
@@ -597,7 +601,7 @@ mod tests {
   "env": { "Z": "1", "A": "2" }
 }"#;
         write(&paths, before);
-        let report = run(&paths, true).unwrap();
+        let report = run(&paths, true, false).unwrap();
         assert!(report.present.iter().any(|e| e.key == "hooks.SessionStart"));
         assert!(report.present.iter().any(|e| e.value == "Bash(librarian status *)"));
 
@@ -625,7 +629,7 @@ mod tests {
         let (_home, paths) = setup();
         let broken = "{ \"model\": \"opus\", }";
         write(&paths, broken);
-        let err = format!("{:#}", run(&paths, true).unwrap_err());
+        let err = format!("{:#}", run(&paths, true, false).unwrap_err());
         assert!(err.contains("not valid JSON"), "{err}");
         assert_eq!(fs::read_to_string(settings_file(&paths)).unwrap(), broken);
         assert!(!backup_file(&settings_file(&paths)).exists());
@@ -636,7 +640,7 @@ mod tests {
         let (_home, paths) = setup();
         let odd = r#"{ "permissions": { "allow": "Bash(*)" } }"#;
         write(&paths, odd);
-        let err = format!("{:#}", run(&paths, true).unwrap_err());
+        let err = format!("{:#}", run(&paths, true, false).unwrap_err());
         assert!(err.contains("`permissions.allow` is not a JSON array"), "{err}");
         assert_eq!(fs::read_to_string(settings_file(&paths)).unwrap(), odd);
         assert!(!backup_file(&settings_file(&paths)).exists());
@@ -651,7 +655,7 @@ mod tests {
         fs::write(&real, "{}").unwrap();
         fs::create_dir_all(home.path().join(".claude")).unwrap();
         std::os::unix::fs::symlink(&real, settings_file(&paths)).unwrap();
-        run(&paths, true).unwrap();
+        run(&paths, true, false).unwrap();
         assert!(settings_file(&paths).is_symlink(), "link kept");
         assert!(fs::read_to_string(&real).unwrap().contains("librarian *"));
     }
@@ -770,7 +774,7 @@ mod tests {
     fn no_nudge_once_applied_even_after_removing_entries() {
         let (_home, paths) = setup();
         claude_code_ran(&paths);
-        run(&paths, true).unwrap();
+        run(&paths, true, false).unwrap();
         assert_eq!(reasons(&paths), None);
         // Applied once, then trimmed by hand down to one entry: not nagged.
         write(&paths, r#"{ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "librarian status --warn" }] }] } }"#);

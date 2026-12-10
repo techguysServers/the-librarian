@@ -364,3 +364,35 @@ fn cursor_commands_install_as_manual_skills_and_migrate_legacy_commands() {
     let again = run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
     assert_eq!(again.count(SyncActionKind::UpToDate), again.actions.len());
 }
+
+#[test]
+fn skills_a_plugin_also_provides_are_one_doctor_warning() {
+    use the_librarian::doctor::run_doctor;
+
+    let repo = tempdir().unwrap();
+    let sha = create_marketplace(repo.path());
+    let home = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(home.path());
+    let config = config_for(&repo.path().to_string_lossy(), vec![Target::Claude]);
+    let mut lock = Lockfile::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+    let mut state = MachineState::default();
+    run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert!(home.path().join(".claude/skills/grilling/SKILL.md").is_file());
+    assert!(home.path().join(".claude/skills/linear/SKILL.md").is_file());
+
+    // Claude Code also has the plugin, with the same two skills.
+    let grilling = fs::read_to_string(repo.path().join("plugins/engineering/skills/grilling/SKILL.md")).unwrap();
+    fake_claude_plugin(home.path(), &sha, &grilling);
+    let linear = fs::read_to_string(repo.path().join("plugins/engineering/skills/linear/SKILL.md")).unwrap();
+    write(&home.path().join(".claude/plugins/cache/tg/engineering").join(&sha[..12]).join("skills/linear/SKILL.md"), &linear);
+
+    let report = run_doctor(&paths, &config, &lock, &state, false).unwrap();
+    let dups: Vec<_> = report.findings.iter().filter(|f| f.code == "readers.duplicate").collect();
+    assert_eq!(dups.len(), 1, "one warning for the plugin, not one per skill: {dups:?}");
+    let f = dups[0];
+    assert_eq!((f.subject.as_str(), f.target), ("engineering@tg", Some(Target::Claude)));
+    assert!(f.message.contains("loads 2 skills more than once") && f.message.contains("grilling, linear"), "{}", f.message);
+    let hint = f.hint.as_deref().unwrap();
+    assert!(hint.contains("`/plugin`") && hint.contains("managed settings") && hint.contains("leave claude out of its `targets`"), "{hint}");
+}
