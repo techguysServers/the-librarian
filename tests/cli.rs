@@ -46,6 +46,7 @@ fn librarian_exe(
         // Never GitHub: tests that check for releases pass LIBRARIAN_RELEASES_URL and clear this.
         .env("LIBRARIAN_NO_UPDATE_CHECK", "1")
         .env_remove("LIBRARIAN_RELEASES_URL")
+        .env_remove("LIBRARIAN_CRATES_INDEX_URL")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1222,12 +1223,13 @@ fn doctor_reports_usage_only_when_relevant() {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Fake GitHub releases: `/latest` redirects to `/tag/v<latest>`, and the installer of that
-/// release is `installer` (404 when `None`).
+/// release is `installer` (404 when `None`). Also the crates.io index file, for the cloud.
 fn releases(latest: &'static str, installer: Option<&'static str>) -> fake::Server {
     fake::Server::start(move |r| {
         let wanted = format!("/download/v{latest}/{}", if cfg!(windows) { "the-librarian-installer.ps1" } else { "the-librarian-installer.sh" });
         match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/latest") => (302, format!("/tag/v{latest}")),
+            ("GET", "/index") => (200, format!("{{\"vers\":\"{latest}\",\"yanked\":false}}\n")),
             ("GET", p) if p == wanted => match installer {
                 Some(script) => (200, script.to_string()),
                 None => (404, "Not Found".into()),
@@ -1242,8 +1244,12 @@ fn checks_of(server: &fake::Server) -> usize {
 }
 
 /// The release check turned on, against `server`.
-fn release_env(server: &fake::Server) -> [(&'static str, String); 2] {
-    [("LIBRARIAN_NO_UPDATE_CHECK", String::new()), ("LIBRARIAN_RELEASES_URL", server.url.clone())]
+fn release_env(server: &fake::Server) -> [(&'static str, String); 3] {
+    [
+        ("LIBRARIAN_NO_UPDATE_CHECK", String::new()),
+        ("LIBRARIAN_RELEASES_URL", server.url.clone()),
+        ("LIBRARIAN_CRATES_INDEX_URL", format!("{}/index", server.url)),
+    ]
 }
 
 fn with<'a>(env: &'a [(&'static str, String)], extra: &[(&'static str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -1500,4 +1506,51 @@ chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
         librarian_exe(&exe, home.path(), &["cloud", "session", "--remote", "/nowhere"], &with(&env, &[]), None);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), format!("new binary: session --remote /nowhere, updated from {VERSION}"));
+}
+
+/// In Claude Code cloud the GitHub proxy blocks release downloads, so `cloud session` asks the
+/// crates.io index and updates with `cargo install` (a fake cargo here).
+#[cfg(unix)]
+#[test]
+fn cloud_session_updates_from_crates_io_in_the_cloud() {
+    use std::os::unix::fs::PermissionsExt;
+    const CARGO: &str = r#"#!/bin/sh
+echo "$@" > "$CARGO_ARGS_FILE"
+while [ "$1" != "--root" ]; do shift; done
+cat > "$2/bin/librarian" <<'END'
+#!/bin/sh
+case "$1" in
+  --version) echo "librarian 99.0.0" ;;
+  cloud) echo "new binary: $2 $3 $4, updated from $LIBRARIAN_CLOUD_UPDATED_FROM" ;;
+esac
+END
+chmod +x "$2/bin/librarian"
+"#;
+    let home = tempdir().unwrap();
+    let exe = installed_copy(home.path());
+    let tools = home.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(tools.join("cargo"), CARGO).unwrap();
+    fs::set_permissions(tools.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let index = fake::Server::start(|r| match r.path.as_str() {
+        "/th/e-/the-librarian" => (200, "{\"vers\":\"1.0.0\",\"yanked\":false}\n{\"vers\":\"99.0.0\",\"yanked\":false}\n".into()),
+        _ => (404, "Not Found".into()),
+    });
+    let args_file = home.path().join("cargo-args");
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap_or_default());
+    let index_url = format!("{}/th/e-/the-librarian", index.url);
+    let env = [
+        ("LIBRARIAN_NO_UPDATE_CHECK", ""),
+        ("CLAUDE_CODE_REMOTE", "true"),
+        // GitHub must not be asked in the cloud.
+        ("LIBRARIAN_RELEASES_URL", "http://127.0.0.1:9"),
+        ("LIBRARIAN_CRATES_INDEX_URL", index_url.as_str()),
+        ("CARGO_ARGS_FILE", args_file.to_str().unwrap()),
+        ("PATH", path.as_str()),
+    ];
+    let (code, out, err) = librarian_exe(&exe, home.path(), &["cloud", "session", "--remote", "/nowhere"], &env, None);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), format!("new binary: session --remote /nowhere, updated from {VERSION}"));
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(args.starts_with("install the-librarian --locked --quiet --force --version 99.0.0 --root "), "{args}");
 }

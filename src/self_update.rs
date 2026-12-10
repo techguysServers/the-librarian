@@ -5,6 +5,10 @@
 //! exact release's dist installer and runs it with `THE_LIBRARIAN_UNMANAGED_INSTALL` set to the
 //! running binary's folder: the new binary replaces this one in place, and the installer leaves
 //! PATH and shell profiles alone. That works for installer and `cargo install` copies alike.
+//!
+//! Claude Code cloud is the exception: its GitHub proxy only serves the repos attached to the
+//! session, so release downloads fail there. In the cloud the latest version comes from the
+//! crates.io index and updating runs `cargo install the-librarian`.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -21,6 +25,10 @@ pub const RELEASES_ENV: &str = "LIBRARIAN_RELEASES_URL";
 /// Set to anything but `0` to turn the passive notice off (`self-update` still works).
 pub const NO_CHECK_ENV: &str = "LIBRARIAN_NO_UPDATE_CHECK";
 pub const DEFAULT_RELEASES: &str = "https://github.com/techguysServers/the-librarian/releases";
+/// The crate's file in the crates.io sparse index (tests point it at a fake server).
+pub const CRATES_INDEX_ENV: &str = "LIBRARIAN_CRATES_INDEX_URL";
+pub const DEFAULT_CRATES_INDEX: &str = "https://index.crates.io/th/e-/the-librarian";
+pub const CRATE: &str = "the-librarian";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// How long a check is reused before the notice asks GitHub again.
 pub const CHECK_TTL_HOURS: i64 = 24;
@@ -73,6 +81,19 @@ pub fn releases_base() -> String {
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASES.to_string())
+}
+
+pub fn crates_index() -> String {
+    std::env::var(CRATES_INDEX_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CRATES_INDEX.to_string())
+}
+
+/// True in Claude Code cloud, where releases come from crates.io instead of GitHub.
+fn from_crates() -> bool {
+    crate::usage::state::is_remote()
 }
 
 pub fn check_disabled() -> bool {
@@ -134,6 +155,35 @@ pub fn fetch_latest(base: &str, timeout: StdDuration) -> Result<String> {
     parse_tag(location).with_context(|| format!("{url} redirected to {location}, which names no version"))
 }
 
+/// The newest version that is neither yanked nor a pre-release, from a sparse index file (one
+/// JSON object per line).
+pub fn parse_index(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| !v.get("yanked").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        .filter_map(|v| v.get("vers").and_then(serde_json::Value::as_str).map(str::to_string))
+        .filter(|v| !v.contains('-'))
+        .filter_map(|v| parse_version(&v).map(|n| (n, v)))
+        .max()
+        .map(|(_, v)| v)
+}
+
+/// The latest version on crates.io.
+pub fn fetch_latest_crate(index: &str, timeout: StdDuration) -> Result<String> {
+    let mut resp = agent(timeout, 5).get(index).call().with_context(|| format!("Could not reach {index}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("{index} answered HTTP {status}");
+    }
+    let text = resp.body_mut().read_to_string().with_context(|| format!("Could not read {index}"))?;
+    parse_index(&text).with_context(|| format!("{index} lists no release"))
+}
+
+/// The latest version: GitHub releases, or crates.io in Claude Code cloud.
+pub fn latest(timeout: StdDuration) -> Result<String> {
+    if from_crates() { fetch_latest_crate(&crates_index(), timeout) } else { fetch_latest(&releases_base(), timeout) }
+}
+
 /// The cached check when it is younger than the TTL (and not from the future).
 fn fresh(check: Option<&ReleaseCheck>, now: DateTime<Utc>) -> Option<&ReleaseCheck> {
     check.filter(|c| c.checked_at <= now && now - c.checked_at < Duration::hours(CHECK_TTL_HOURS))
@@ -163,7 +213,7 @@ pub fn notice(paths: &LibrarianPaths) -> Option<Notice> {
     let mut state = MachineState::load_or_default(&path).ok()?;
     let now = Utc::now();
     if fresh(state.release_check.as_ref(), now).is_none() {
-        let fetched = fetch_latest(&releases_base(), CHECK_TIMEOUT).ok();
+        let fetched = latest(CHECK_TIMEOUT).ok();
         state.release_check = Some(record(state.release_check.as_ref(), fetched, now));
         let _ = state.save(&path);
     }
@@ -172,7 +222,7 @@ pub fn notice(paths: &LibrarianPaths) -> Option<Notice> {
 
 /// Ask GitHub now (no cache) and remember the answer for the notice.
 pub fn check_now(paths: &LibrarianPaths) -> Result<String> {
-    let latest = fetch_latest(&releases_base(), SELF_UPDATE_TIMEOUT)?;
+    let latest = latest(SELF_UPDATE_TIMEOUT)?;
     let path = paths.state_file();
     if let Ok(mut state) = MachineState::load_or_default(&path) {
         state.release_check = Some(ReleaseCheck { latest: Some(latest.clone()), checked_at: Utc::now() });
@@ -207,9 +257,47 @@ fn installer_name() -> &'static str {
     if cfg!(windows) { "the-librarian-installer.ps1" } else { "the-librarian-installer.sh" }
 }
 
-/// Download release `version`'s installer and run it into `dir`, then check that the binary
-/// there reports `version`.
+/// Install release `version` into `dir` (the dist installer, or `cargo install` in Claude Code
+/// cloud), then check that the binary there reports `version`.
 pub fn install(version: &str, dir: &Path) -> Result<()> {
+    if from_crates() {
+        cargo_install(version, dir)?;
+    } else {
+        run_dist_installer(version, dir)?;
+    }
+    let out = Command::new(binary_in(dir))
+        .arg("--version")
+        .output()
+        .with_context(|| format!("Could not run the new {}", binary_in(dir).display()))?;
+    let reported = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if reported != format!("librarian {version}") {
+        bail!("The install ran, but {} reports `{reported}` instead of librarian {version}", binary_in(dir).display());
+    }
+    Ok(())
+}
+
+/// `cargo install the-librarian --version <v> --root <dir's parent>`: cargo puts the binary in
+/// `<root>/bin`, so `dir` must be a `bin` folder (`~/.cargo/bin` for the installer's copies).
+fn cargo_install(version: &str, dir: &Path) -> Result<()> {
+    let root = match dir.file_name().and_then(|n| n.to_str()) {
+        Some("bin") => dir.parent().context("The bin folder has no parent")?,
+        _ => bail!("{} is not a bin folder, so `cargo install` cannot replace librarian there", dir.display()),
+    };
+    let out = Command::new("cargo")
+        .args(["install", CRATE, "--locked", "--quiet", "--force", "--version", version, "--root"])
+        .arg(root)
+        .output()
+        .context("Could not run `cargo install` (is cargo on PATH?)")?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
+        bail!("`cargo install {CRATE} --version {version}` failed ({}): {last}", out.status);
+    }
+    Ok(())
+}
+
+/// Download release `version`'s dist installer and run it into `dir`.
+fn run_dist_installer(version: &str, dir: &Path) -> Result<()> {
     let url = format!("{}/download/v{version}/{}", releases_base(), installer_name());
     // GitHub serves release files from a CDN through a redirect, so this one follows it.
     let mut resp = agent(DOWNLOAD_TIMEOUT, 5).get(&url).call().with_context(|| format!("Could not download {url}"))?;
@@ -224,17 +312,7 @@ pub fn install(version: &str, dir: &Path) -> Result<()> {
     std::fs::write(&file, script).with_context(|| format!("Could not write {}", file.display()))?;
     let result = run_installer(&file, dir);
     let _ = std::fs::remove_file(&file);
-    result?;
-
-    let out = Command::new(binary_in(dir))
-        .arg("--version")
-        .output()
-        .with_context(|| format!("Could not run the new {}", binary_in(dir).display()))?;
-    let reported = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if reported != format!("librarian {version}") {
-        bail!("The installer ran, but {} reports `{reported}` instead of librarian {version}", binary_in(dir).display());
-    }
-    Ok(())
+    result
 }
 
 fn installer_command(file: &Path, dir: &Path) -> Command {
@@ -304,6 +382,20 @@ pub fn remove_old_binary() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_newest_release_from_the_crates_index() {
+        let index = [
+            r#"{"name":"the-librarian","vers":"1.6.0","yanked":false}"#,
+            r#"{"name":"the-librarian","vers":"1.10.0","yanked":false}"#,
+            r#"{"name":"the-librarian","vers":"1.11.0","yanked":true}"#,
+            r#"{"name":"the-librarian","vers":"2.0.0-rc.1","yanked":false}"#,
+            "not json",
+        ]
+        .join("\n");
+        assert_eq!(parse_index(&index).as_deref(), Some("1.10.0"));
+        assert_eq!(parse_index(""), None);
+    }
 
     #[test]
     fn reads_the_version_from_a_tag_or_redirect() {

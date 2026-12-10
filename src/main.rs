@@ -1060,7 +1060,7 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
 
     // 1. The latest release, then the rest of the work by that binary.
     if updated_from.is_none() && !self_update::check_disabled() {
-        match self_update::fetch_latest(&self_update::releases_base(), std::time::Duration::from_secs(10)) {
+        match self_update::latest(std::time::Duration::from_secs(10)) {
             Ok(latest) if self_update::is_newer(&latest, self_update::CURRENT) => {
                 let installed = self_update::install_dir()
                     .and_then(|dir| self_update::install(&latest, &dir).map(|_| self_update::binary_in(&dir)));
