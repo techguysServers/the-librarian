@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/techguysServers/the-librarian/compare/v1.5.0...v1.5.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* clear cloud token steps for agents, one warning per duplicating plugin ([#14](https://github.com/techguysServers/the-librarian/issues/14)) ([4676860](https://github.com/techguysServers/the-librarian/commit/4676860924784826f78b6985cc6fa1f32f25e94b))
+
 ## [1.5.0](https://github.com/techguysServers/the-librarian/compare/v1.4.0...v1.5.0) (2026-12-10)
 
 
