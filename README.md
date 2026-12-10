@@ -192,9 +192,13 @@ build, is cached, and cannot read the environment's variables; the container is 
 each session. So the setup script only installs librarian and hands over to it:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.sh | sh
+cargo install the-librarian --locked
 "$HOME/.cargo/bin/librarian" cloud setup --remote https://github.com/<you>/librarian-config.git
 ```
+
+Use `cargo install` (crates.io), not the GitHub installer: a cloud session's GitHub proxy only
+serves the repos attached to the session, so downloading a release from GitHub fails there (HTTP
+404). crates.io is on the default allowlist. The build takes about a minute.
 
 Then add `LIBRARIAN_GITHUB_TOKEN` (the token above; `--token-env` picks another name) to the
 environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--link-dir`), makes
@@ -202,8 +206,9 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
 `librarian-bootstrap` hook) and applies `claude-settings --apply --usage-hook`. Each session,
 `cloud session`:
 
-1. updates librarian to the latest release, then lets the new binary do the rest, so a new
-   release reaches the environment without editing or rebuilding it;
+1. updates librarian to the latest release (checked on crates.io, installed with `cargo install`),
+   then lets the new binary do the rest, so a new release reaches the environment without editing
+   or rebuilding it;
 2. gives the token to the config repo and to each `https://github.com/` source in its
    librarian.toml, one git credential helper per exact repo (never the whole owner, so the
    session's own access to its attached repos is untouched);
@@ -211,9 +216,8 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
    -> Y, skills synced`), followed by any `librarian status --warn` line. On a failure it prints
    `librarian: setup failed (<reason>), see <data folder>/cloud-session.log`. It always exits 0.
 
-The default network level allows `github.com`; if the download fails, also allow
-`objects.githubusercontent.com` and `release-assets.githubusercontent.com`, where GitHub serves
-release files.
+With limited network access, keep **Allow package managers** checked (crates.io) and add
+`app.groupmilestones.com` for usage reporting.
 
 To report token usage from cloud sessions too, get a key in Milestone (your team's Settings,
 Connected machines, **Connect a cloud environment**) and add it as `LIBRARIAN_USAGE_TOKEN` to the
