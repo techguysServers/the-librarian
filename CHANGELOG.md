@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/techguysServers/the-librarian/compare/v1.5.1...v1.6.0) (2026-12-10)
+
+
+### Features
+
+* librarian cloud setup / cloud session for Claude Code cloud environments ([#16](https://github.com/techguysServers/the-librarian/issues/16)) ([ed4fbc0](https://github.com/techguysServers/the-librarian/commit/ed4fbc04baf44fcf028bf69b4ff778eaf1a62bd3))
+
 ## [1.5.1](https://github.com/techguysServers/the-librarian/compare/v1.5.0...v1.5.1) (2026-12-10)
 
 
