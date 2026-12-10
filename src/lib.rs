@@ -3,6 +3,7 @@ pub mod changes;
 pub mod claude_plugins;
 pub mod claude_settings;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 pub mod discovery;
 pub mod doctor;

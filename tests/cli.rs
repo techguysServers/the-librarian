@@ -1405,3 +1405,99 @@ fn claude_settings_usage_hook_adds_the_stop_hook_without_a_token() {
     librarian(h, &["claude-settings", "--apply", "--usage-hook"]);
     assert_eq!(settings(h), before, "a second run changes nothing");
 }
+
+/// A config repo with an empty librarian.toml, committed, to clone in a cloud session.
+fn config_repo(dir: &Path) -> String {
+    git(dir, &["init", "-q"]);
+    write(&dir.join("librarian.toml"), "version = 1\n");
+    commit_all(dir, "config");
+    dir.to_string_lossy().into_owned()
+}
+
+#[test]
+fn cloud_setup_makes_the_session_hook_first_and_links_the_binary() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    // What the older shell setup script left behind.
+    write(
+        &h.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"librarian-bootstrap","timeout":120}]}]}}"#,
+    );
+    let bin = h.join("usr-local-bin");
+    let remote = "https://github.com/o/config.git";
+    let args = ["cloud", "setup", "--remote", remote, "--link-dir", bin.to_str().unwrap()];
+    let (code, out, err) = librarian(h, &args);
+    assert_eq!(code, 0, "{out}{err}");
+    let settings = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(h.join(".claude/settings.json")).unwrap()).unwrap()
+    };
+    let s = settings();
+    let starts = s["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(starts.len(), 1, "the bootstrap hook is replaced and no separate `status --warn` is added: {starts:?}");
+    assert_eq!(starts[0]["hooks"][0]["command"], format!("librarian cloud session --remote {remote}"));
+    assert_eq!(starts[0]["hooks"][0]["timeout"], 120);
+    assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "librarian usage hook || true");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::canonicalize(bin.join("librarian")).unwrap(),
+        fs::canonicalize(env!("CARGO_BIN_EXE_librarian")).unwrap()
+    );
+
+    let before = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+    let (code, out, _) = librarian(h, &args);
+    assert_eq!(code, 0);
+    assert!(out.contains("already up to date"), "{out}");
+    assert_eq!(fs::read_to_string(h.join(".claude/settings.json")).unwrap(), before, "a second run changes nothing");
+
+    let (code, _, err) = librarian(h, &["cloud", "setup", "--remote", "x; rm -rf ~", "--link-dir", bin.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--remote"), "{err}");
+}
+
+#[test]
+fn cloud_session_clones_and_syncs_and_never_fails_the_session() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let repo = tempdir().unwrap();
+    let remote = config_repo(repo.path());
+    let env = [("UNSET_TEST_TOKEN", "")];
+    let args = ["cloud", "session", "--remote", remote.as_str(), "--token-env", "UNSET_TEST_TOKEN"];
+    let (code, out, err) = librarian_with(h, &args, &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.lines().next(), Some("librarian: skills synced"), "{out}");
+    assert!(h.join(".config/librarian/librarian.toml").is_file());
+    assert!(h.join(".claude/skills/librarian/SKILL.md").is_file(), "the built-in skill is installed");
+    let log = fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
+    assert!(log.contains("UNSET_TEST_TOKEN is not set") && log.contains("sync:"), "{log}");
+    assert!(!h.join(".gitconfig").exists(), "no token, no credential helper");
+
+    let other = tempdir().unwrap();
+    let missing = other.path().join("missing").to_string_lossy().into_owned();
+    let (code, out, _) = librarian_with(other.path(), &["cloud", "session", "--remote", missing.as_str()], &env, None);
+    assert_eq!(code, 0, "a failure must not block the session");
+    assert!(out.starts_with("librarian: setup failed (") && out.contains("cloud-session.log"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_session_updates_first_and_lets_the_new_binary_finish() {
+    const INSTALLER: &str = r#"#!/bin/sh
+dir="$THE_LIBRARIAN_UNMANAGED_INSTALL"
+cat > "$dir/librarian.new" <<'END'
+#!/bin/sh
+case "$1" in
+  --version) echo "librarian 99.0.0" ;;
+  cloud) echo "new binary: $2 $3 $4, updated from $LIBRARIAN_CLOUD_UPDATED_FROM" ;;
+esac
+END
+chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
+"#;
+    let home = tempdir().unwrap();
+    let exe = installed_copy(home.path());
+    let server = releases("99.0.0", Some(INSTALLER));
+    let env = release_env(&server);
+    let (code, out, err) =
+        librarian_exe(&exe, home.path(), &["cloud", "session", "--remote", "/nowhere"], &with(&env, &[]), None);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), format!("new binary: session --remote /nowhere, updated from {VERSION}"));
+}

@@ -170,7 +170,10 @@ pub fn merge(root: &mut Value, data_dir: &str, config_dir: &str, usage_hook: boo
     let (mut added, mut present) = (Vec::new(), Vec::new());
     for entry in wanted(data_dir, config_dir, usage_hook) {
         let is_new = if entry.key == "hooks.SessionStart" {
-            add_hook(root, "SessionStart", HOOK_COMMAND, HOOK_COMMAND)?
+            // `librarian cloud session` runs `status --warn` itself, after it has synced: a second
+            // hook would run before the config is cloned and report it missing.
+            !has_hook(root, "SessionStart", crate::cloud::SESSION_MARKER)
+                && add_hook(root, "SessionStart", HOOK_COMMAND, HOOK_COMMAND)?
         } else if entry.key == "hooks.Stop" {
             add_hook(root, "Stop", USAGE_HOOK_COMMAND, USAGE_HOOK_LINE)?
         } else {
@@ -207,6 +210,15 @@ fn add_hook(root: &mut Value, event: &str, present: &str, command: &str) -> Resu
         list.push(Value::Object(group));
     }
     Ok(!has)
+}
+
+/// A hook of `event` has `present` in its command.
+fn has_hook(root: &Value, event: &str, present: &str) -> bool {
+    root["hooks"][event].as_array().is_some_and(|groups| {
+        groups.iter().any(|g| {
+            g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(present))))
+        })
+    })
 }
 
 /// The array at `path`, creating missing objects and the array itself.
@@ -314,6 +326,48 @@ pub fn add_usage_hook(paths: &LibrarianPaths) -> Result<HookEdit> {
         .with_context(|| format!("Cannot add the Stop hook to {} (nothing was written)", file.display()))?;
     let backup = if changed { write_settings(&file, &root, created)? } else { None };
     Ok(HookEdit { settings_file: file, changed, backup })
+}
+
+/// Make `command` (a `librarian cloud session …` line) the first SessionStart hook, with a
+/// timeout, replacing any other `librarian cloud session` hook and the shell-script
+/// `librarian-bootstrap` hook it supersedes. Same backup and atomic write as `--apply`; no write
+/// when nothing changes.
+pub fn set_session_hook(paths: &LibrarianPaths, command: &str, timeout_secs: u64) -> Result<HookEdit> {
+    let file = settings_file(paths);
+    let existing = read_settings(&file)?;
+    let created = existing.is_none();
+    let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
+    let before = root.clone();
+    let first_is_it = root["hooks"]["SessionStart"][0]["hooks"]
+        .as_array()
+        .is_some_and(|hs| hs.len() == 1 && hs[0]["command"] == command && hs[0]["timeout"] == timeout_secs);
+    if !first_is_it {
+        remove_hook(&mut root, "SessionStart", crate::cloud::SESSION_MARKER);
+        remove_exact_hook(&mut root, "SessionStart", crate::cloud::LEGACY_BOOTSTRAP);
+        let list = array_at(&mut root, &["hooks", "SessionStart"])
+            .with_context(|| format!("Cannot add the SessionStart hook to {} (nothing was written)", file.display()))?;
+        let mut hook = Map::new();
+        hook.insert("type".into(), "command".into());
+        hook.insert("command".into(), command.into());
+        hook.insert("timeout".into(), timeout_secs.into());
+        let mut group = Map::new();
+        group.insert("hooks".into(), Value::Array(vec![Value::Object(hook)]));
+        list.insert(0, Value::Object(group));
+    }
+    let changed = root != before;
+    let backup = if changed { write_settings(&file, &root, created)? } else { None };
+    Ok(HookEdit { settings_file: file, changed, backup })
+}
+
+/// Remove hooks of `event` whose command is exactly `command` (then empty groups).
+fn remove_exact_hook(root: &mut Value, event: &str, command: &str) {
+    let Some(list) = root.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(Value::as_array_mut) else { return };
+    list.retain_mut(|group| {
+        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        let before = inner.len();
+        inner.retain(|h| h["command"].as_str().map(str::trim) != Some(command));
+        inner.len() == before || !inner.is_empty()
+    });
 }
 
 /// Remove exactly the usage Stop hook: each hook whose command contains `librarian usage hook`,

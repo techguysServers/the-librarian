@@ -187,21 +187,40 @@ librarian init --remote https://github.com/<you>/librarian-config.git && librari
 - `librarian` hides `user:token@` in any git error it prints.
 - No home folder, or a read-only one? Point `LIBRARIAN_HOME` at a writable folder.
 
-**Claude Code cloud sessions** (claude.ai/code): in the cloud environment's settings, paste the three
-steps into the setup script and add `GH_TOKEN` to its environment variables. The default network
-level allows `github.com`; if the download fails, also allow `objects.githubusercontent.com` and
-`release-assets.githubusercontent.com`, where GitHub serves release files. The environment caches
-the setup result, so new sessions start with the skills from when it was built; change the setup
-script to rebuild it. That is also how a cloud environment gets a newer librarian: `self-update`
-there would last one session, so the SessionStart line says to rebuild instead.
+**Claude Code cloud sessions** (claude.ai/code): the environment's setup script runs once per
+build, is cached, and cannot read the environment's variables; the container is thrown away after
+each session. So the setup script only installs librarian and hands over to it:
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.sh | sh
+"$HOME/.cargo/bin/librarian" cloud setup --remote https://github.com/<you>/librarian-config.git
+```
+
+Then add `LIBRARIAN_GITHUB_TOKEN` (the token above; `--token-env` picks another name) to the
+environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--link-dir`), makes
+`librarian cloud session --remote <url>` the first SessionStart hook (replacing the older
+`librarian-bootstrap` hook) and applies `claude-settings --apply --usage-hook`. Each session,
+`cloud session`:
+
+1. updates librarian to the latest release, then lets the new binary do the rest, so a new
+   release reaches the environment without editing or rebuilding it;
+2. gives the token to the config repo and to each `https://github.com/` source in its
+   librarian.toml, one git credential helper per exact repo (never the whole owner, so the
+   session's own access to its attached repos is untouched);
+3. clones the config and syncs, then prints `librarian: skills synced` (or `librarian: updated X
+   -> Y, skills synced`), followed by any `librarian status --warn` line. On a failure it prints
+   `librarian: setup failed (<reason>), see <data folder>/cloud-session.log`. It always exits 0.
+
+The default network level allows `github.com`; if the download fails, also allow
+`objects.githubusercontent.com` and `release-assets.githubusercontent.com`, where GitHub serves
+release files.
 
 To report token usage from cloud sessions too, get a key in Milestone (your team's Settings,
-Connected machines, **Connect a cloud environment**), add it as `LIBRARIAN_USAGE_TOKEN` to the
-environment variables, and end the setup script with `librarian claude-settings --apply
---usage-hook`. The setup script cannot read the variable, so `--usage-hook` adds the Stop hook
-anyway; it does nothing in a session without the token (see
-[Usage reporting](#usage-reporting-milestone)). Sessions report as host `cloud`. In a cloud
-session, `librarian usage status` and `usage connect` give these steps when the token is missing.
+Connected machines, **Connect a cloud environment**) and add it as `LIBRARIAN_USAGE_TOKEN` to the
+environment variables. `cloud setup` already added the Stop hook; it does nothing in a session
+without the token (see [Usage reporting](#usage-reporting-milestone)). Sessions report as host
+`cloud`. In a cloud session, `librarian usage status` and `usage connect` give these steps when the
+token is missing.
 
 **CI** (GitHub Actions and others): run the same steps with `GH_TOKEN` from a secret.
 
@@ -219,6 +238,8 @@ session, `librarian usage status` and `usage connect` give these steps when the 
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
+| `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
+| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone, sync, print one line. Always exits 0 |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
 Codex sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is
@@ -341,8 +362,8 @@ exclude = ["someone/side-project", "eufekt/*"]   # owner/name globs
 **Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Get a key
 in Milestone (your team's Settings, Connected machines, **Connect a cloud environment**), set it as
 `LIBRARIAN_USAGE_TOKEN` in the environment's settings (`printf %s "$LIBRARIAN_USAGE_TOKEN" |
-librarian usage connect --token-stdin` checks it), and run `librarian claude-settings --apply
---usage-hook` from the setup script. When the token is missing in a cloud session, `usage status`
+librarian usage connect --token-stdin` checks it). The Stop hook comes from `librarian cloud setup`
+in the setup script, or `librarian claude-settings --apply --usage-hook`. When the token is missing in a cloud session, `usage status`
 and `usage connect` give these steps, worded for the agent to pass on.
 
 ## Rules and Cursor
