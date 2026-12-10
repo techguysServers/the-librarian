@@ -7,7 +7,7 @@
 //! librarian, give the GitHub token to the config and source repos, clone, sync). Keeping both
 //! in the binary means a new release changes them without editing any setup script.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 /// Any SessionStart hook whose command contains this is librarian's cloud hook.
@@ -77,6 +77,8 @@ pub fn set_credential(url: &str, helper: &str) -> Result<()> {
 /// Link the running binary as `<dir>/librarian`, so hooks find it on PATH. Returns the link.
 #[cfg(unix)]
 pub fn link_binary(dir: &Path) -> Result<PathBuf> {
+    use anyhow::Context;
+    use anyhow::Context;
     let exe = std::env::current_exe().context("Could not find the running librarian binary")?;
     let exe = crate::paths::canonicalize(&exe).unwrap_or(exe);
     let link = dir.join("librarian");
