@@ -1527,14 +1527,14 @@ fn cloud_session_updates_from_crates_io_in_the_cloud() {
     const CARGO: &str = r#"#!/bin/sh
 echo "$@" > "$CARGO_ARGS_FILE"
 while [ "$1" != "--root" ]; do shift; done
-cat > "$2/bin/librarian" <<'END'
+cat > "$2/bin/librarian.new" <<'END'
 #!/bin/sh
 case "$1" in
   --version) echo "librarian 99.0.0" ;;
   cloud) echo "new binary: $2 $3 $4, updated from $LIBRARIAN_CLOUD_UPDATED_FROM" ;;
 esac
 END
-chmod +x "$2/bin/librarian"
+chmod +x "$2/bin/librarian.new" && mv "$2/bin/librarian.new" "$2/bin/librarian"
 "#;
     let home = tempdir().unwrap();
     let exe = installed_copy(home.path());
