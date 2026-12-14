@@ -54,7 +54,7 @@ pub const EXCLUDED_COMMAND: &str = "librarian *";
 /// act on the update notice without a prompt.
 const ALLOW_COMMANDS: &[&str] = &[
     "status", "diff", "doctor", "explain", "stats", "rules", "claude-settings", "sync", "update",
-    "new", "adopt", "save", "self-update",
+    "new", "adopt", "save", "pull", "self-update",
 ];
 
 /// Commands that change which sources are installed, or set up a machine: always ask.

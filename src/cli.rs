@@ -95,6 +95,19 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Bring your config folder up to date with its remote, then sync. How skills saved on
+    /// another machine or in another session arrive here
+    ///
+    /// Fetches `origin` and fast-forwards; when this machine also has commits of its own, puts
+    /// them on top (rebase); a conflict in librarian.lock alone takes origin's lock, which the sync
+    /// then rewrites. Stops without changing anything when local edits are in the way or other
+    /// files conflict, and says what to do
+    Pull {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Pull latest upstream commits, update librarian.lock, and sync
     ///
     /// When Claude Code is in use and its settings block librarian or were never set up for it,
@@ -487,9 +500,10 @@ pub enum CloudAction {
     /// The SessionStart hook `cloud setup` adds. Updates librarian to the latest release (unless
     /// LIBRARIAN_NO_UPDATE_CHECK is set), gives the token in --token-env to the config repo and
     /// each https://github.com source (a git credential helper per exact repo), clones the
-    /// config, syncs, then prints `librarian status --warn`. Always exits 0 and prints
-    /// `librarian: skills synced` or `librarian: setup failed (...)`; details go to
-    /// cloud-session.log in the data folder
+    /// config (or, when it is already there, pulls it as `librarian pull` does), syncs, then
+    /// prints `librarian status --warn`. Always exits 0 and prints `librarian: skills synced`
+    /// plus a line telling the agent to run `librarian pull` for skills saved later, or
+    /// `librarian: setup failed (...)`; details go to cloud-session.log in the data folder
     Session {
         /// The config repo to clone
         #[arg(long, value_name = "URL")]

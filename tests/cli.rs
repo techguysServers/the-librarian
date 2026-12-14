@@ -252,6 +252,84 @@ fn agent_loop_copy_a_team_skill_save_it_and_restore_it_on_a_new_machine() {
 }
 
 #[test]
+fn pull_brings_skills_saved_on_another_machine_and_keeps_local_commits() {
+    // Machine A with a remote, and machine B cloned from it.
+    let a_home = tempdir().unwrap();
+    let a = a_home.path();
+    assert_eq!(librarian(a, &["init"]).0, 0);
+    let remote = tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let branch = git(&a.join(".config/librarian"), &["branch", "--show-current"]);
+    git(remote.path(), &["symbolic-ref", "HEAD", &format!("refs/heads/{}", branch.trim())]);
+    let remote_arg = remote.path().to_string_lossy().to_string();
+    let (code, out, err) = librarian(a, &["init", "--remote", &remote_arg]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(librarian(a, &["save"]).0, 0);
+    let b_home = tempdir().unwrap();
+    let b = b_home.path();
+    let (code, out, err) = librarian(b, &["init", "--remote", &remote_arg]);
+    assert_eq!(code, 0, "{out}{err}");
+    let b_cfg = b.join(".config/librarian");
+    let pull = |h: &Path| -> (i32, serde_json::Value, String) {
+        let (code, out, err) = librarian(h, &["pull", "--json"]);
+        (code, serde_json::from_str(&out).unwrap_or(serde_json::Value::Null), format!("{out}{err}"))
+    };
+
+    // A saves a skill; B pulls it and has it installed.
+    let new_skill = |h: &Path, name: &str| {
+        let (code, out, err) = librarian(h, &["new", "skill", name, "-d", "A test skill."]);
+        assert_eq!(code, 0, "{out}{err}");
+    };
+    new_skill(a, "from-a");
+    assert_eq!(librarian(a, &["save", "-m", "from-a"]).0, 0);
+    assert!(!b.join(".claude/skills/from-a").exists());
+    let (code, v, all) = pull(b);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!((v["pull"]["commits"].as_u64(), v["pull"]["rebased"].as_bool()), (Some(1), Some(false)), "{all}");
+    assert!(b.join(".claude/skills/from-a/SKILL.md").is_file(), "{all}");
+
+    // Nothing new: nothing changes, the lock stays byte-identical.
+    let lock = fs::read(b_cfg.join("librarian.lock")).unwrap();
+    let (code, out, err) = librarian(b, &["pull"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("up to date with origin"), "{out}");
+    assert_eq!(fs::read(b_cfg.join("librarian.lock")).unwrap(), lock);
+
+    // Both machines saved: B's push is refused and points at pull; pull puts B's commit on top.
+    new_skill(a, "second-from-a");
+    assert_eq!(librarian(a, &["save", "-m", "second-from-a"]).0, 0);
+    new_skill(b, "from-b");
+    let (code, _, err) = librarian(b, &["save", "-m", "from-b"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("run `librarian pull`, then `librarian save` again"), "{err}");
+    let (code, v, all) = pull(b);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!((v["pull"]["commits"].as_u64(), v["pull"]["rebased"].as_bool()), (Some(1), Some(true)), "{all}");
+    assert!(b.join(".claude/skills/second-from-a/SKILL.md").is_file() && b.join(".claude/skills/from-b/SKILL.md").is_file());
+    let (code, out, err) = librarian(b, &["save"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Pushed"), "{out}");
+
+    // Both edited the same lines: pull stops, and B's repo is exactly as it was.
+    assert_eq!(pull(a).0, 0);
+    let edit = |h: &Path, text: &str| {
+        let f = h.join(".config/librarian/personal/skills/from-a/SKILL.md");
+        let body = fs::read_to_string(&f).unwrap();
+        fs::write(&f, body.replace("A test skill.", text)).unwrap();
+    };
+    edit(a, "Edited on A.");
+    assert_eq!(librarian(a, &["save"]).0, 0);
+    edit(b, "Edited on B.");
+    assert_eq!(librarian(b, &["save", "--no-push"]).0, 0);
+    let head = git(&b_cfg, &["rev-parse", "HEAD"]);
+    let (code, _, all) = pull(b);
+    assert_eq!(code, 1, "{all}");
+    assert!(all.contains("conflict with origin's, so nothing changed"), "{all}");
+    assert_eq!(git(&b_cfg, &["rev-parse", "HEAD"]), head);
+    assert!(git(&b_cfg, &["status", "--porcelain"]).trim().is_empty(), "no rebase left half done");
+}
+
+#[test]
 fn status_warn_never_fails_a_hook() {
     let home = tempdir().unwrap();
     let (code, out, _) = librarian(home.path(), &["status", "--warn"]);
@@ -1487,6 +1565,19 @@ fn cloud_session_clones_and_syncs_and_never_fails_the_session() {
     let log = fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
     assert!(log.contains("UNSET_TEST_TOKEN is not set") && log.contains("sync:"), "{log}");
     assert!(!h.join(".gitconfig").exists(), "no token, no credential helper");
+    assert!(out.lines().nth(1).is_some_and(|l| l.contains("run `librarian pull`")), "the agent is told how to get later skills: {out}");
+
+    // A later session finds the config already there (the environment's cache): it pulls what
+    // was saved since, instead of syncing the old copy.
+    write(&repo.path().join("librarian.toml"), "version = 1\n\n[[sources]]\nname = \"personal\"\npath = \"personal\"\n");
+    write(&repo.path().join("personal/skills/saved-later/SKILL.md"), "---\nname: saved-later\ndescription: Saved after the first session.\n---\nBody\n");
+    commit_all(repo.path(), "saved later");
+    let (code, out, err) = librarian_with(h, &args, &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.lines().next(), Some("librarian: skills synced"), "{out}");
+    assert!(h.join(".claude/skills/saved-later/SKILL.md").is_file(), "{out}");
+    let log = fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
+    assert!(log.contains("pulled 1 commit(s)"), "{log}");
 
     let other = tempdir().unwrap();
     let missing = other.path().join("missing").to_string_lossy().into_owned();

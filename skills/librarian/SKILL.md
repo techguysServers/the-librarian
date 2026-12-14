@@ -26,7 +26,8 @@ reason over the result.
 4. **Check**: `librarian doctor`. Fix every finding about this skill before saving.
 5. **Save**: `librarian save -m "<what changed>"`. It syncs, commits the config repo and pushes it
    when it has a remote. Saving is what makes the skill survive and reach the user's other
-   machines; do it when the user is happy with the skill.
+   machines; do it when the user is happy with the skill. If the push is refused because origin
+   moved on, run `librarian pull`, then `librarian save` again.
 
 Writing the skill:
 - Name: lowercase letters, digits and single hyphens, at most 64 characters, same as the folder.
@@ -42,6 +43,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 
 | The user asks | Run |
 |---|---|
+| A skill saved on another machine or in another session is missing here | `librarian pull` (fetches the config repo, then syncs; `sync` alone never fetches it) |
 | What do I have, is anything out of date or edited? | `librarian status` (`--all` adds unmanaged items, `--remote` or `--remote-ttl 4h` checks upstream) |
 | Is my setup healthy? Why does a skill not load? | `librarian doctor` |
 | What is this skill, where is its file, who uses it? | `librarian explain <name>` (also `/command`, `plugin:name`); read the `Source` file it prints |
