@@ -58,6 +58,7 @@ fn run() -> Result<ExitCode> {
             | Commands::Sync { .. }
             | Commands::Update { .. }
             | Commands::Save { .. }
+            | Commands::Pull { .. }
             | Commands::Doctor { .. }
     );
 
@@ -70,6 +71,7 @@ fn run() -> Result<ExitCode> {
             cmd_status(&paths, remote, remote_ttl.as_deref(), all, check, quiet, json)
         }
         Commands::Save { message, no_push, json } => cmd_save(&paths, message.as_deref(), no_push, json),
+        Commands::Pull { json } => cmd_pull(&paths, json),
         Commands::Sync { dry_run, force, json } => {
             cmd_sync(&paths, None, SyncOptions { dry_run, force }, json)
         }
@@ -456,9 +458,137 @@ fn cmd_save(paths: &LibrarianPaths, message: Option<&str>, no_push: bool, json: 
         println!("{} to origin.", "Pushed".green().bold());
     } else if let Some(e) = &push_error {
         eprintln!("{} committed locally, but the push failed: {e}", "error:".red().bold());
+        if is_behind_rejection(e) {
+            eprintln!("origin has commits this machine does not: run `librarian pull`, then `librarian save` again.");
+        }
     } else if !has_remote {
         println!("No remote yet: `librarian init --remote <url>` backs it up and lets other machines clone it.");
     }
+    Ok(code)
+}
+
+/// A push git refused because origin moved on (another machine saved first).
+fn is_behind_rejection(push_error: &str) -> bool {
+    push_error.contains("non-fast-forward") || push_error.contains("fetch first")
+}
+
+#[derive(Serialize)]
+struct Pulled {
+    /// Commit before and after (short).
+    before: String,
+    after: String,
+    /// Commits that came from origin.
+    commits: usize,
+    /// This machine's own commits were put on top of origin's.
+    rebased: bool,
+}
+
+/// Brings the config repo up to date with `origin/<branch>`: fast-forward, or rebase this
+/// machine's commits on top. On a conflict the rebase is aborted, so the repo is as it was.
+fn pull_config(dir: &Path) -> Result<Pulled> {
+    let shown = dir.display();
+    if !git::is_repo(dir) {
+        bail!("{shown} is not a git repo. On a new machine, `librarian init --remote <url>` clones your config.");
+    }
+    if git::run_in(dir, &["remote"])?.trim().is_empty() {
+        bail!("{shown} has no remote yet: `librarian init --remote <url>` connects one.");
+    }
+    let branch = git::run_in(dir, &["branch", "--show-current"])?;
+    let branch = branch.trim();
+    if branch.is_empty() {
+        bail!("{shown} is not on a branch: `git -C {shown} switch <branch>`, then `librarian pull` again.");
+    }
+    git::run_in(dir, &["fetch", "-q", "origin"])?;
+    let short = |rev: &str| git::run_in(dir, &["rev-parse", "--short", rev]).map(|s| s.trim().to_string());
+    let before = short("HEAD")?;
+    let upstream = format!("refs/remotes/origin/{branch}");
+    let unchanged = |before: String| Pulled { after: before.clone(), before, commits: 0, rebased: false };
+    if git::run_in(dir, &["rev-parse", "--verify", "-q", &upstream]).is_err() {
+        return Ok(unchanged(before)); // nothing pushed to this branch yet
+    }
+    let commits: usize = git::run_in(dir, &["rev-list", "--count", &format!("HEAD..{upstream}")])?.trim().parse().unwrap_or(0);
+    if commits == 0 {
+        return Ok(unchanged(before));
+    }
+    let local_edits_hint = "Save them first with `librarian save --no-push`, then run `librarian pull` again.";
+    let rebased = if git::is_ancestor(dir, "HEAD", &upstream) == Some(true) {
+        if let Err(e) = git::run_in(dir, &["merge", "--ff-only", "-q", &upstream]) {
+            bail!("Local edits in {shown} are in the way of origin's changes. {local_edits_hint}\n{e:#}");
+        }
+        false
+    } else {
+        let dirty = !git::run_in(dir, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty();
+        if dirty {
+            bail!("{shown} has commits of its own and uncommitted edits. {local_edits_hint}");
+        }
+        if let Err(e) = rebase_onto(dir, &upstream) {
+            bail!(
+                "This machine's commits conflict with origin's, so nothing changed. Merge them by hand: `git -C {shown} pull --rebase`, fix the conflicts, `git -C {shown} rebase --continue`, then `librarian sync`.\n{e:#}"
+            );
+        }
+        true
+    };
+    Ok(Pulled { before, after: short("HEAD")?, commits, rebased })
+}
+
+/// `git rebase <upstream>`, where a conflict in librarian.lock alone takes origin's lock: the
+/// sync after the pull rewrites path sources' entries from their files. Any other conflict
+/// aborts the rebase, so the repo is as it was, and returns the error.
+fn rebase_onto(dir: &Path, upstream: &str) -> Result<()> {
+    let mut step = git::run_in(dir, &["rebase", "-q", upstream]).map(|_| ());
+    // One round per replayed commit at most; the bound only guards against a loop.
+    for _ in 0..10_000 {
+        let Err(e) = step else { return Ok(()) };
+        let conflicted = git::run_in(dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        if conflicted.lines().map(str::trim).filter(|l| !l.is_empty()).ne(["librarian.lock"]) {
+            let _ = git::run_in(dir, &["rebase", "--abort"]);
+            return Err(e);
+        }
+        // During a rebase, "ours" is the side being rebased onto: origin.
+        git::run_in(dir, &["checkout", "--ours", "--", "librarian.lock"])?;
+        git::run_in(dir, &["add", "librarian.lock"])?;
+        let empty = git::run_in(dir, &["diff", "--cached", "--quiet"]).is_ok();
+        step = if empty {
+            git::run_in(dir, &["rebase", "--skip"]).map(|_| ()) // the commit only changed the lock
+        } else {
+            git::run_in(dir, &["-c", "core.editor=true", "rebase", "--continue"]).map(|_| ())
+        };
+    }
+    let _ = git::run_in(dir, &["rebase", "--abort"]);
+    bail!("`git rebase {upstream}` did not finish")
+}
+
+#[derive(Serialize)]
+struct PullReport {
+    pull: Pulled,
+    sync: SyncReport,
+}
+
+fn cmd_pull(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
+    let pull = pull_config(&paths.config_dir)?;
+    let config = load_config(paths)?;
+    let mut lock = load_lock(paths)?;
+    let mut state = MachineState::load_or_default(&paths.state_file())?;
+    let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, SyncOptions::default())?;
+    report.claude_settings = claude_settings::nudge(paths, &config);
+    lock.save(&paths.lock_file())?;
+    state.save(&paths.state_file())?;
+    let code = sync_exit_code(Some(&report));
+    if json {
+        print_json(&PullReport { pull, sync: report })?;
+        return Ok(code);
+    }
+    match (pull.commits, pull.rebased) {
+        (0, _) => println!("{} is up to date with origin ({}).", paths.config_dir.display(), pull.after),
+        (n, false) => println!("{} {n} commit(s) from origin: {} -> {}", "Pulled".green().bold(), pull.before, pull.after),
+        (n, true) => println!(
+            "{} {n} commit(s) from origin and put this machine's commits on top: {} -> {} (`librarian save` pushes them)",
+            "Pulled".green().bold(),
+            pull.before,
+            pull.after
+        ),
+    }
+    output::print_sync_report(&report);
     Ok(code)
 }
 
@@ -1037,6 +1167,10 @@ fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_d
 
 /// `librarian cloud session`: the SessionStart hook. Prints one line for the agent (then any
 /// `status --warn` line) and always exits 0, so a failure never blocks the session.
+/// Told to the session's agent (a SessionStart hook's output is part of its context).
+const PULL_HINT: &str =
+    "librarian: skills saved after this session started (on another machine or in another session) are not here yet: run `librarian pull` to get them";
+
 fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> ExitCode {
     use std::io::Write;
     use std::process::Command;
@@ -1103,6 +1237,14 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
             }
             git::clone(remote, &paths.config_dir)?;
             note(&format!("cloned {remote} into {}", paths.config_dir.display()));
+        } else {
+            // A copy from the environment's cache or an earlier session: bring it up to date.
+            // A failed pull is logged and the session syncs the copy it has.
+            match pull_config(&paths.config_dir) {
+                Ok(p) if p.commits == 0 => note(&format!("config up to date ({})", p.after)),
+                Ok(p) => note(&format!("pulled {} commit(s): {} -> {}", p.commits, p.before, p.after)),
+                Err(e) => note(&format!("could not pull the config, syncing the copy here: {e:#}")),
+            }
         }
         if token_set {
             let config = load_config(paths)?;
@@ -1133,6 +1275,7 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
                 line.push_str(" (an edited copy was left alone: run `librarian doctor`)");
             }
             println!("{line}");
+            println!("{PULL_HINT}");
         }
         Err(e) => {
             note(&format!("failed: {e:#}"));

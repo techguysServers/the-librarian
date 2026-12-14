@@ -78,6 +78,7 @@ my skill loading?". The agent then runs this loop:
 | Install the edit everywhere | `librarian sync` |
 | Check it | `librarian doctor` (spec, size, description, broken references) |
 | Save it | `librarian save -m "<message>"`: sync, commit and push the config repo |
+| Get what was saved on another machine | `librarian pull`: bring the config repo up to date with its remote, then sync |
 
 All commands work without prompts. Most take `--json`, and the exit codes are listed under
 [Exit codes](#exit-codes).
@@ -212,9 +213,12 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
 2. gives the token to the config repo and to each `https://github.com/` source in its
    librarian.toml, one git credential helper per exact repo (never the whole owner, so the
    session's own access to its attached repos is untouched);
-3. clones the config and syncs, then prints `librarian: skills synced` (or `librarian: updated X
-   -> Y, skills synced`), followed by any `librarian status --warn` line. On a failure it prints
-   `librarian: setup failed (<reason>), see <data folder>/cloud-session.log`. It always exits 0.
+3. clones the config, or pulls it when the environment's cache already has a copy (a failed pull
+   is logged and the copy is synced as it is), and syncs. It prints `librarian: skills synced` (or
+   `librarian: updated X -> Y, skills synced`) and a line telling the session's agent that skills
+   saved after the session started arrive with `librarian pull`, followed by any `librarian
+   status --warn` line. On a failure it prints `librarian: setup failed (<reason>), see <data
+   folder>/cloud-session.log`. It always exits 0.
 
 With limited network access, keep **Allow package managers** checked (crates.io) and add
 `app.groupmilestones.com` for usage reporting.
@@ -255,7 +259,7 @@ sent anywhere. Only `librarian usage` sends anything, and only once you connect 
 |---|---|
 | 0 | Done |
 | 1 | Error. Also: `status --check` found a problem, `doctor` found an error (with `--strict`, a warning), `usage status --check` found a failure, `usage push` could not send |
-| 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync`, `save` or the `sync` after `self-update` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
+| 2 | `sync`, `update`, `add`, `remove`, `adopt`, `new --sync`, `save`, `pull` or the `sync` after `self-update` finished but left something alone: an edited or unmanaged copy. `librarian doctor` says how to resolve it |
 
 `--json` works on every command except `init`, `rules` and `usage hook` (which prints nothing and
 always exits 0).
@@ -273,7 +277,7 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
-| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save`, `self-update` | no prompt for the everyday commands, and none for an agent that updates librarian |
+| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save`, `pull`, `self-update` | no prompt for the everyday commands, and none for an agent that updates librarian |
 | `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
 
 It always prints one line about the Stop hook: `Stop hook (usage reporting): wanted, a usage token
