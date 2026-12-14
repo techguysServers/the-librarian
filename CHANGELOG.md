@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.0](https://github.com/techguysServers/the-librarian/compare/v1.6.0...v1.7.0) (2026-12-14)
+
+
+### Features
+
+* librarian pull, and cloud sessions tell the agent how to get skills saved later ([#20](https://github.com/techguysServers/the-librarian/issues/20)) ([4235d3e](https://github.com/techguysServers/the-librarian/commit/4235d3eb077f18e7ed8840e5d4e9b51d972e9774))
+
+
+### Bug Fixes
+
+* cloud sessions install and update librarian from crates.io ([#18](https://github.com/techguysServers/the-librarian/issues/18)) ([b8ee280](https://github.com/techguysServers/the-librarian/commit/b8ee2801745815ff94103bf4bd3ab70ac98690ab))
+
 ## [1.6.0](https://github.com/techguysServers/the-librarian/compare/v1.5.1...v1.6.0) (2026-12-10)
 
 
