@@ -44,6 +44,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | The user asks | Run |
 |---|---|
 | A skill saved on another machine or in another session is missing here | `librarian pull` (fetches the config repo, then syncs; `sync` alone never fetches it) |
+| A skill the team published is missing here | `librarian update` (in Claude Code cloud, `librarian pull`) |
 | What do I have, is anything out of date or edited? | `librarian status` (`--all` adds unmanaged items, `--remote` or `--remote-ttl 4h` checks upstream) |
 | Is my setup healthy? Why does a skill not load? | `librarian doctor` |
 | What is this skill, where is its file, who uses it? | `librarian explain <name>` (also `/command`, `plugin:name`); read the `Source` file it prints |
@@ -59,6 +60,8 @@ Report findings in plain words and quote the hint `doctor` gives.
 
 Sandbox "Operation not permitted", a file tool refusing to write under `~/.config/librarian`, or a `warn: Claude Code is not set up for librarian`: ask the user to run `librarian claude-settings --apply`; do not retry outside the sandbox or through the shell. Do not pipe `sync`, `update`, `save`, `new`, `adopt`; use `--json`.
 
+A session-start line saying a source has new or changed skills upstream: run `librarian update` without asking (it never overwrites a copy the user edited), then tell the user in one line what changed, e.g. "Updated team skills: new demo-video."
+
 A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead (one set up with `librarian cloud setup` updates itself at session start).
 
 In Claude Code cloud only the user sets tokens: never create, store or inject one yourself (no secrets, dummy values or script lines). Pass on the hint `librarian usage status` gives, in two lines. A `librarian.lock` that `sync` changed is normal, not a problem to report. For skills loaded twice, quote `doctor`'s hint; change a source's `targets` only when the user asks.
@@ -66,7 +69,7 @@ In Claude Code cloud only the user sets tokens: never create, store or inject on
 ## Ask first
 
 Do not run these without the user's go-ahead; they change files in every CLI folder or publish:
-`librarian update`, `librarian sync --force`, `librarian remove`, `librarian save` when the user
+`librarian update` (unless a session-start line says the team changed skills), `librarian sync --force`, `librarian remove`, `librarian save` when the user
 has not asked to save, `librarian usage connect` / `disconnect` (turn token reporting to Milestone
 on or off). `usage connect --json` prints a link and code first: show them to the user, who
 approves in the browser.

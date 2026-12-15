@@ -346,15 +346,30 @@ fn cmd_status(
     Ok(ExitCode::from(1))
 }
 
+/// How often the session hook asks git sources for new commits when no `--remote` flag is given.
+const WARN_UPSTREAM_TTL_HOURS: i64 = 24;
+
 /// `status --warn`: a line for a SessionStart hook, never a failing exit code. A newer release
-/// gets its own line first, worded for the agent that reads it.
+/// gets its own line first, worded for the agent that reads it, then skills that changed upstream
+/// (checked once a day unless `--remote` / `--remote-ttl` says otherwise), then other problems.
 fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str>) -> ExitCode {
     // Before the skills check, which saves state.json after reading it.
     if let Some(notice) = self_update::notice(paths) {
         println!("{}", notice.session_line());
     }
-    let result = (|| -> Result<Vec<String>> {
-        let remote_mode = resolve_remote_check(remote, remote_ttl)?;
+    // Without a flag, a daily check: team skills published since the last `librarian update`
+    // reach the session. Off with LIBRARIAN_NO_UPDATE_CHECK, and in Claude Code cloud, where
+    // `cloud session` has just updated. A failed check stays quiet: the hook is not the place for
+    // network errors.
+    let implicit = !remote && remote_ttl.is_none();
+    let result = (|| -> Result<(Vec<String>, Vec<String>)> {
+        let remote_mode = if !implicit {
+            resolve_remote_check(remote, remote_ttl)?
+        } else if self_update::check_disabled() || crate::usage::state::is_remote() {
+            RemoteCheck::Off
+        } else {
+            RemoteCheck::Ttl(chrono::Duration::hours(WARN_UPSTREAM_TTL_HOURS))
+        };
         let config = load_config(paths)?;
         let lock = load_lock(paths)?;
         let mut state = MachineState::load_or_default(&paths.state_file())?;
@@ -369,9 +384,25 @@ fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str
         if cache_dirty {
             let _ = state.save(&paths.state_file());
         }
-        Ok(report.problems())
+        let behind: Vec<String> = report.sources.iter().filter(|s| s.upstream_outdated).map(|s| s.name.clone()).collect();
+        let mut rest = report.clone();
+        for s in &mut rest.sources {
+            s.upstream_outdated = false;
+            if implicit {
+                s.remote_error = None;
+            }
+        }
+        Ok((behind, rest.problems()))
     })();
-    match result {
+    if let Ok((behind, _)) = &result
+        && !behind.is_empty()
+    {
+        let names = behind.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+        println!(
+            "librarian: source {names} has new or changed skills upstream. Run `librarian update`, then tell the user in one line what changed."
+        );
+    }
+    match result.map(|(_, problems)| problems) {
         Ok(problems) if problems.is_empty() => {}
         Ok(problems) => {
             let shown: Vec<&str> = problems.iter().take(3).map(String::as_str).collect();
@@ -483,6 +514,19 @@ struct Pulled {
     rebased: bool,
 }
 
+/// Restores librarian.lock when it is the only file with uncommitted edits.
+fn discard_lock_only_edits(dir: &Path) -> Result<()> {
+    if !git::is_repo(dir) {
+        return Ok(());
+    }
+    let dirty = git::run_in(dir, &["status", "--porcelain", "--untracked-files=no"])?;
+    let files: Vec<&str> = dirty.lines().filter_map(|l| l.split_whitespace().last()).collect(); // "M librarian.lock" (run_in trims the leading space)
+    if files == ["librarian.lock"] {
+        git::run_in(dir, &["checkout", "--", "librarian.lock"])?;
+    }
+    Ok(())
+}
+
 /// Brings the config repo up to date with `origin/<branch>`: fast-forward, or rebase this
 /// machine's commits on top. On a conflict the rebase is aborted, so the repo is as it was.
 fn pull_config(dir: &Path) -> Result<Pulled> {
@@ -565,11 +609,21 @@ struct PullReport {
 }
 
 fn cmd_pull(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
+    // In Claude Code cloud the session moved git sources to their latest commit (`cloud session`
+    // runs `update`), so librarian.lock differs from the saved one. That change is redone below:
+    // drop it, so origin's lock can come in.
+    let cloud = crate::usage::state::is_remote();
+    if cloud {
+        discard_lock_only_edits(&paths.config_dir)?;
+    }
     let pull = pull_config(&paths.config_dir)?;
     let config = load_config(paths)?;
     let mut lock = load_lock(paths)?;
     let mut state = MachineState::load_or_default(&paths.state_file())?;
-    let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, None, SyncOptions::default())?;
+    // In the cloud, team sources follow their latest commit, as at the session's start.
+    let all = BTreeSet::new();
+    let update = cloud.then_some(&all);
+    let mut report = resolve_and_sync(paths, &config, &mut lock, &mut state, update, SyncOptions::default())?;
     report.claude_settings = claude_settings::nudge(paths, &config);
     lock.save(&paths.lock_file())?;
     state.save(&paths.state_file())?;
@@ -1169,7 +1223,7 @@ fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_d
 /// `status --warn` line) and always exits 0, so a failure never blocks the session.
 /// Told to the session's agent (a SessionStart hook's output is part of its context).
 const PULL_HINT: &str =
-    "librarian: skills saved after this session started (on another machine or in another session) are not here yet: run `librarian pull` to get them";
+    "librarian: skills saved or published after this session started (yours from another machine or session, or your team's) are not here yet: run `librarian pull` to get them";
 
 fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> ExitCode {
     use std::io::Write;
@@ -1255,12 +1309,15 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
             }
             note(&format!("{token_env} is used for: {}", urls.join(", ")));
         }
+        // `update`, not `sync`: git sources move to their latest commit, so skills the team
+        // published since the config was last saved are in the session. The lock change stays in
+        // this throwaway copy (or goes out with the next `librarian save`).
         let exe = std::env::current_exe().context("Could not find the running librarian binary")?;
-        let out = Command::new(&exe).arg("sync").output().context("Could not run `librarian sync`")?;
-        note(&format!("sync:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+        let out = Command::new(&exe).arg("update").output().context("Could not run `librarian update`")?;
+        note(&format!("update:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         let code = out.status.code().unwrap_or(1);
         if code == 1 {
-            bail!("`librarian sync` failed");
+            bail!("`librarian update` failed");
         }
         Ok(code)
     })();

@@ -52,7 +52,10 @@ pub enum Commands {
         #[arg(long, short = 'q')]
         quiet: bool,
         /// One short warning on stdout when something needs attention, nothing otherwise; always
-        /// exits 0. Meant for a Claude Code SessionStart hook (same command on every OS)
+        /// exits 0. Meant for a Claude Code SessionStart hook (same command on every OS). Without
+        /// --remote or --remote-ttl, checks git sources upstream once a day (off with
+        /// LIBRARIAN_NO_UPDATE_CHECK) and tells the agent to run `librarian update` when the team
+        /// published or changed skills
         #[arg(long, conflicts_with_all = ["json", "check"])]
         warn: bool,
         /// Output machine-readable JSON
@@ -101,7 +104,8 @@ pub enum Commands {
     /// Fetches `origin` and fast-forwards; when this machine also has commits of its own, puts
     /// them on top (rebase); a conflict in librarian.lock alone takes origin's lock, which the sync
     /// then rewrites. Stops without changing anything when local edits are in the way or other
-    /// files conflict, and says what to do
+    /// files conflict, and says what to do. In Claude Code cloud, also moves team sources to their
+    /// latest commit, as the session start does
     Pull {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -500,9 +504,10 @@ pub enum CloudAction {
     /// The SessionStart hook `cloud setup` adds. Updates librarian to the latest release (unless
     /// LIBRARIAN_NO_UPDATE_CHECK is set), gives the token in --token-env to the config repo and
     /// each https://github.com source (a git credential helper per exact repo), clones the
-    /// config (or, when it is already there, pulls it as `librarian pull` does), syncs, then
-    /// prints `librarian status --warn`. Always exits 0 and prints `librarian: skills synced`
-    /// plus a line telling the agent to run `librarian pull` for skills saved later, or
+    /// config (or, when it is already there, pulls it as `librarian pull` does), runs `librarian
+    /// update` (team sources at their latest commit), then prints `librarian status --warn`.
+    /// Always exits 0 and prints `librarian: skills synced` plus a line telling the agent to run
+    /// `librarian pull` for skills saved or published later, or
     /// `librarian: setup failed (...)`; details go to cloud-session.log in the data folder
     Session {
         /// The config repo to clone
