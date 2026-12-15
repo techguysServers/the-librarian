@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0](https://github.com/techguysServers/the-librarian/compare/v1.7.0...v1.8.0) (2026-12-15)
+
+
+### Features
+
+* new team skills reach every session without a manual update ([#21](https://github.com/techguysServers/the-librarian/issues/21)) ([bf5e86f](https://github.com/techguysServers/the-librarian/commit/bf5e86f64140620d6cf61c27f69969812d1963b7))
+
 ## [1.7.0](https://github.com/techguysServers/the-librarian/compare/v1.6.0...v1.7.0) (2026-12-14)
 
 
