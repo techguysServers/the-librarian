@@ -27,6 +27,38 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// The longest an upstream check may take: `status --warn` runs it in a SessionStart hook, which
+/// must never hang on a network that drops packets.
+const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `run_git` without a working folder, killed after `timeout`.
+fn run_git_timeout(args: &[&str], timeout: std::time::Duration) -> Result<String> {
+    let mut child = Command::new("git")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to execute `git {}`", redact_credentials(&args.join(" "))))?;
+    let start = std::time::Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("`git {}` took longer than {}s", redact_credentials(&args.join(" ")), timeout.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("`git {}` failed: {}", redact_credentials(&args.join(" ")), redact_credentials(&detail));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// `text` with the user/password part of every `scheme://user:token@host` URL replaced by `***`,
 /// so a token in a remote URL never reaches the terminal or an agent's context.
 pub fn redact_credentials(text: &str) -> String {
@@ -152,7 +184,7 @@ pub fn remote_head_commit(repo_url: &str, git_ref: Option<&str>) -> Result<Strin
     }
     let ref_spec = git_ref.unwrap_or("HEAD");
     let peeled = format!("{ref_spec}^{{}}");
-    let out = run_git(&["ls-remote", repo_url, ref_spec, &peeled], None)?;
+    let out = run_git_timeout(&["ls-remote", repo_url, ref_spec, &peeled], LS_REMOTE_TIMEOUT)?;
     pick_remote_sha(&out, ref_spec)
         .with_context(|| format!("No remote ref '{ref_spec}' found at {repo_url}"))
 }

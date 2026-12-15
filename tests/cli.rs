@@ -654,12 +654,12 @@ fn status_remote_ttl_caches_upstream_checks_and_refreshes_on_update() {
     // `--remote-ttl 0s` bypasses the cache and detects the update.
     let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "0s"]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("source 'team' has upstream updates"), "{out}");
+    assert!(out.contains("source 'team' has new or changed skills upstream. Run `librarian update`"), "{out}");
 
     // `--remote-ttl 4h` now remembers the outdated remote commit without hitting upstream again.
     let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("source 'team' has upstream updates"), "{out}");
+    assert!(out.contains("source 'team' has new or changed skills upstream. Run `librarian update`"), "{out}");
 
     // After `librarian update`, the cache is refreshed so `--remote-ttl 4h` goes silent immediately.
     let (code, out, err) = librarian(h, &["update", "team"]);
@@ -667,6 +667,66 @@ fn status_remote_ttl_caches_upstream_checks_and_refreshes_on_update() {
     let (code, out, err) = librarian(h, &["status", "--warn", "--remote-ttl", "4h"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.trim().is_empty(), "expected clean status right after update: {out}");
+}
+
+#[test]
+fn status_warn_checks_git_sources_once_a_day_and_tells_the_agent_to_update() {
+    let home = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+    let h = home.path();
+    let r = repo.path();
+    create_marketplace(r);
+    assert_eq!(librarian(h, &["init", "--no-git"]).0, 0);
+    let (code, out, err) = librarian(h, &["add", r.to_str().unwrap(), "--name", "team", "--plugin", "engineering"]);
+    assert_eq!(code, 0, "{out}{err}");
+    write(
+        &r.join("plugins/engineering/skills/published-later/SKILL.md"),
+        "---\nname: published-later\ndescription: Published after this machine's last update.\n---\nBody\n",
+    );
+    commit_all(r, "publish a skill");
+    // A day later: `add` cached the upstream commit it locked, and that cache has expired.
+    let forget_upstream = || {
+        let state = h.join(".local/share/librarian/state.json");
+        let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        v["remote_cache"] = serde_json::json!({});
+        fs::write(&state, v.to_string()).unwrap();
+    };
+    forget_upstream();
+
+    // The passive checks on (a dead releases URL keeps the release check off the network).
+    let env = [("LIBRARIAN_NO_UPDATE_CHECK", ""), ("LIBRARIAN_RELEASES_URL", "http://127.0.0.1:9")];
+    let (code, out, err) = librarian_with(h, &["status", "--warn"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("librarian: source 'team' has new or changed skills upstream. Run `librarian update`, then tell the user in one line what changed."),
+        "{out}"
+    );
+    assert!(!out.contains("skill problem"), "the update is not repeated as a problem: {out}");
+
+    // `librarian update` brings it in; the next hook is quiet.
+    let (code, out, err) = librarian(h, &["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(h.join(".claude/skills/published-later/SKILL.md").is_file());
+    let (code, out, err) = librarian_with(h, &["status", "--warn"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("upstream"), "{out}");
+
+    // LIBRARIAN_NO_UPDATE_CHECK turns the check off; an unreachable source never shows an error.
+    write(&r.join("plugins/engineering/skills/published-later/SKILL.md"), "---\nname: published-later\ndescription: Changed.\n---\nBody 2\n");
+    commit_all(r, "change it");
+    forget_upstream();
+    let (code, out, _) = librarian(h, &["status", "--warn"]);
+    assert_eq!(code, 0);
+    assert!(out.trim().is_empty(), "off by LIBRARIAN_NO_UPDATE_CHECK: {out}");
+    let moved = tempdir().unwrap();
+    fs::rename(r, moved.path().join("gone")).unwrap();
+    let (code, out, _) = librarian_with(h, &["status", "--warn", "--remote-ttl", "0s"], &env, None);
+    assert_eq!(code, 0);
+    assert!(out.contains("remote check failed"), "an explicit check reports the failure: {out}");
+    forget_upstream();
+    let (code, out, _) = librarian_with(h, &["status", "--warn"], &env, None);
+    assert_eq!(code, 0);
+    assert!(!out.contains("remote check failed"), "the daily check stays quiet: {out}");
 }
 
 #[test]
@@ -1563,7 +1623,7 @@ fn cloud_session_clones_and_syncs_and_never_fails_the_session() {
     assert!(h.join(".config/librarian/librarian.toml").is_file());
     assert!(h.join(".claude/skills/librarian/SKILL.md").is_file(), "the built-in skill is installed");
     let log = fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
-    assert!(log.contains("UNSET_TEST_TOKEN is not set") && log.contains("sync:"), "{log}");
+    assert!(log.contains("UNSET_TEST_TOKEN is not set") && log.contains("update:"), "{log}");
     assert!(!h.join(".gitconfig").exists(), "no token, no credential helper");
     assert!(out.lines().nth(1).is_some_and(|l| l.contains("run `librarian pull`")), "the agent is told how to get later skills: {out}");
 
@@ -1584,6 +1644,52 @@ fn cloud_session_clones_and_syncs_and_never_fails_the_session() {
     let (code, out, _) = librarian_with(other.path(), &["cloud", "session", "--remote", missing.as_str()], &env, None);
     assert_eq!(code, 0, "a failure must not block the session");
     assert!(out.starts_with("librarian: setup failed (") && out.contains("cloud-session.log"), "{out}");
+}
+
+#[test]
+fn cloud_session_installs_team_skills_published_since_the_config_was_saved() {
+    // A laptop saved a config whose lock pins the team source at its first commit.
+    let team = tempdir().unwrap();
+    create_marketplace(team.path());
+    let laptop = tempdir().unwrap();
+    assert_eq!(librarian(laptop.path(), &["init", "--no-git"]).0, 0);
+    let (code, out, err) = librarian(laptop.path(), &["add", team.path().to_str().unwrap(), "--name", "team", "--plugin", "engineering"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let cfg = laptop.path().join(".config/librarian");
+    let repo = tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    fs::copy(cfg.join("librarian.toml"), repo.path().join("librarian.toml")).unwrap();
+    fs::copy(cfg.join("librarian.lock"), repo.path().join("librarian.lock")).unwrap();
+    commit_all(repo.path(), "config");
+    let remote = repo.path().to_string_lossy().into_owned();
+
+    // The team publishes a skill afterwards.
+    write(
+        &team.path().join("plugins/engineering/skills/demo-video/SKILL.md"),
+        "---\nname: demo-video\ndescription: Published after the config was saved.\n---\nBody\n",
+    );
+    commit_all(team.path(), "publish demo-video");
+
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let env = [("UNSET_TEST_TOKEN", ""), ("CLAUDE_CODE_REMOTE", "true")];
+    let args = ["cloud", "session", "--remote", remote.as_str(), "--token-env", "UNSET_TEST_TOKEN"];
+    let (code, out, err) = librarian_with(h, &args, &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.lines().next(), Some("librarian: skills synced"), "{out}");
+    assert!(h.join(".claude/skills/demo-video/SKILL.md").is_file(), "the session has the team's latest skills: {out}");
+
+    // The laptop saves again (its lock changes too): `librarian pull` in the session still works,
+    // although the session's own update left librarian.lock edited.
+    let (code, out, err) = librarian(laptop.path(), &["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    fs::copy(cfg.join("librarian.lock"), repo.path().join("librarian.lock")).unwrap();
+    write(&repo.path().join("README.md"), "saved on the laptop\n");
+    commit_all(repo.path(), "saved on the laptop");
+    let (code, out, err) = librarian_with(h, &["pull"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Pulled 1 commit(s)"), "{out}");
+    assert!(h.join(".claude/skills/demo-video/SKILL.md").is_file(), "pull keeps the team's latest skills: {out}");
 }
 
 #[cfg(unix)]

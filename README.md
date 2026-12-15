@@ -214,10 +214,13 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
    librarian.toml, one git credential helper per exact repo (never the whole owner, so the
    session's own access to its attached repos is untouched);
 3. clones the config, or pulls it when the environment's cache already has a copy (a failed pull
-   is logged and the copy is synced as it is), and syncs. It prints `librarian: skills synced` (or
+   is logged and the copy is synced as it is), and runs `librarian update`: team sources move to
+   their latest commit, so a skill the team published today is in today's sessions, even if
+   nobody has run `librarian update` on a laptop since. It prints `librarian: skills synced` (or
    `librarian: updated X -> Y, skills synced`) and a line telling the session's agent that skills
-   saved after the session started arrive with `librarian pull`, followed by any `librarian
-   status --warn` line. On a failure it prints `librarian: setup failed (<reason>), see <data
+   saved or published after the session started arrive with `librarian pull` (which in the cloud
+   also moves team sources to their latest commit), followed by any `librarian status --warn`
+   line. On a failure it prints `librarian: setup failed (<reason>), see <data
    folder>/cloud-session.log`. It always exits 0.
 
 With limited network access, keep **Allow package managers** checked (crates.io) and add
@@ -238,7 +241,7 @@ token is missing.
 |---|---|
 | `librarian status [--all] [--remote \| --remote-ttl 4h]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile. `--remote-ttl` reuses a cached upstream check from `state.json` until it expires |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
-| `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks). A newer librarian release gets its own line first, telling the agent to run `librarian self-update` |
+| `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks). A newer librarian release gets its own line first, telling the agent to run `librarian self-update`; team sources with new or changed skills (checked once a day) get the next, telling it to run `librarian update` |
 | `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |
 | `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice (one warning per plugin that duplicates skills, listing them), drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
@@ -247,7 +250,7 @@ token is missing.
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
 | `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
-| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone, sync, print one line. Always exits 0 |
+| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config, install the latest team skills (`update`), print one line. Always exits 0 |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
 Codex sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is
@@ -301,9 +304,12 @@ entry, you are not reminded. With `--json` the warning is a `claude_settings` fi
 (`reasons`: `sandbox`, `file-tools`, `not-set-up`; and the `message`), under `sync` for `save`.
 These commands never write the settings file, and the warning does not change their exit code.
 
-The hook checks only local state, so it is instant. To also check upstream for new commits without
-hitting the network on every session start, change it to `librarian status --warn --remote-ttl 4h`
-(caches the upstream commit in `state.json` for 4 hours; `--remote` checks every time). Cursor has
+The hook checks local state, and once a day asks each team source for new commits (`git
+ls-remote`, cached in `state.json`; a failed check stays quiet). When the team published or
+changed skills, it tells the session's agent to run `librarian update` and say in one line what
+changed, so new team skills reach everyone without anyone remembering to update.
+`LIBRARIAN_NO_UPDATE_CHECK=1` turns that off; `librarian status --warn --remote-ttl 4h` checks
+more often (`--remote` every time). Cursor has
 no equivalent hook, so run `librarian doctor` there.
 
 ### Limits `doctor` checks, and where they come from
