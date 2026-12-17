@@ -149,4 +149,17 @@ impl ClaudePluginIndex {
     pub fn get(&self, kind: ArtifactKind, name: &str) -> Option<&ClaudePluginArtifact> {
         self.artifacts.get(&(kind, name.to_string()))
     }
+
+    /// The native install of a source item that comes from plugin `plugin` (the lock's `plugin`
+    /// field): the same kind and name, from an installed plugin whose id is `<plugin>@<marketplace>`.
+    /// Claude Code already loads it, so a copy in `~/.claude` would load it twice.
+    pub fn provides(
+        &self,
+        plugin: &str,
+        kind: ArtifactKind,
+        name: &str,
+    ) -> Option<&ClaudePluginArtifact> {
+        self.get(kind, name)
+            .filter(|a| a.plugin_id.split('@').next() == Some(plugin))
+    }
 }

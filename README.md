@@ -60,9 +60,11 @@ session start when a skill is out of date, and lets agents run librarian under C
 sandbox. Until you do, `sync`, `update` and `save` remind you with one `warn:` line. See
 [Claude Code settings](#claude-code-settings).
 
-`librarian` installs into every CLI, Claude Code included. If Claude Code also loads the same
-skills as a native plugin, `status` shows `dup!`: uninstall the plugin in Claude Code, or keep
-Claude out of that source (`--targets cursor,codex,gemini`).
+`librarian` installs into every CLI, Claude Code included. When Claude Code already loads a
+plugin natively (one your organization installs, for example), `sync` installs no Claude copy of
+that plugin's skills and commands, and `status` shows them as `plugin`. Where it is not installed,
+as in Claude Code cloud, where organization plugins do not load, Claude gets the copies. So one
+config works in both places.
 
 ## Working with an agent
 

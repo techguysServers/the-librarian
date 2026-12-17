@@ -286,6 +286,12 @@ pub fn build_status_with_remote(
                         && !(artifact.kind == ArtifactKind::Command
                             && paths.command_install_path(target, &artifact.name).is_none())
                 };
+                // `sync` installs no Claude copy of an item Claude's native plugin provides.
+                let is_targeted = is_targeted
+                    && !(target == Target::Claude
+                        && artifact.plugin.as_deref().is_some_and(|p| {
+                            claude_plugins.provides(p, artifact.kind, &artifact.name).is_some()
+                        }));
 
                 if artifact.kind == ArtifactKind::Rule {
                     let cell = match paths.rule_dest(target, &artifact.name) {
