@@ -65,6 +65,10 @@ pub enum Commands {
 
     /// Materialize librarian.lock into all configured CLI folders
     ///
+    /// Skips the Claude Code copy of a plugin skill or command that Claude Code already loads from
+    /// that plugin installed natively (e.g. through your organization), so it loads once; where
+    /// the plugin is not installed (Claude Code cloud), the copy is installed.
+    ///
     /// When Claude Code is in use and its settings block librarian or were never set up for it,
     /// also prints one `warn:` line pointing at `librarian claude-settings --apply`
     /// (`claude_settings` in --json). Never changes those settings

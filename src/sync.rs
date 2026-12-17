@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::changes::SourceChanges;
+use crate::claude_plugins::ClaudePluginIndex;
 use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, SourceConfig, Target};
 use crate::discovery::discover_source;
 use crate::git;
@@ -150,6 +151,10 @@ pub fn plan_desired<'a>(
 ) -> Result<Plan<'a>> {
     let mut items: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'a>> = BTreeMap::new();
     let mut blocks: BTreeMap<Target, Vec<BlockRuleSource>> = BTreeMap::new();
+    // Claude Code loads its native plugins itself: an item one of them already provides gets no
+    // copy in ~/.claude, so it loads once. Where the plugin is not installed (Claude Code cloud,
+    // where organization plugins do not load), the copy is installed.
+    let claude_plugins = ClaudePluginIndex::scan(&paths.claude_installed_plugins_file());
 
     for source in &config.sources {
         let Some(locked_source) = lock.sources.get(&source.name) else {
@@ -169,6 +174,12 @@ pub fn plan_desired<'a>(
 
         for artifact in &locked_source.artifacts {
             for &target in source.effective_targets(&config.defaults) {
+                if target == Target::Claude
+                    && let Some(plugin) = artifact.plugin.as_deref()
+                    && claude_plugins.provides(plugin, artifact.kind, &artifact.name).is_some()
+                {
+                    continue;
+                }
                 match artifact.kind {
                     ArtifactKind::Command
                         if paths.command_install_path(target, &artifact.name).is_none() =>

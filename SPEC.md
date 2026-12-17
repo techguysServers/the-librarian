@@ -76,6 +76,8 @@ Read-only inspection of `~/.claude/plugins/installed_plugins.json` and its plugi
 - `plugin!` when Claude's native plugin version differs from `librarian.lock`.
 - `dup!` when an item exists in both `~/.claude/skills` (or `commands`) and Claude's native plugin cache.
 
+`sync` installs no Claude copy of a source item that comes from plugin `p` (the lock's `plugin` field) when `installed_plugins.json` lists a plugin `p@<marketplace>` whose cache holds an item of the same kind and name: Claude Code already loads it. Such items count as not targeted for Claude in `status` (`plugin` / `plugin!`), and a copy librarian installed earlier is pruned (unless drifted). Where the plugin is not installed (Claude Code cloud, where organization plugins do not load) the copy is installed as usual. A same-named item from a plugin with another name does not count. Rules are never skipped.
+
 ### Safety Rules
 
 - `sync` never overwrites an `unmanaged` file/directory unless `--force` is passed.

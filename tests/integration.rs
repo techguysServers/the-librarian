@@ -349,3 +349,101 @@ fn detects_unmanaged_conflict_and_claude_duplicate() {
         CellState::Conflict
     );
 }
+
+fn write_installed_plugin(paths: &LibrarianPaths, plugin_id: &str, cache: &Path, sha: &str) {
+    fs::create_dir_all(paths.claude_installed_plugins_file().parent().unwrap()).unwrap();
+    fs::write(
+        paths.claude_installed_plugins_file(),
+        serde_json::json!({
+            "version": 2,
+            "plugins": { plugin_id: [{ "installPath": cache, "gitCommitSha": sha }] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// A source that targets Claude gets no copy in ~/.claude of what Claude's native plugin already
+/// loads (the organization's plugin on a laptop), and a full copy where that plugin is not
+/// installed (Claude Code cloud, where organization plugins do not load).
+#[test]
+fn claude_copy_is_skipped_only_where_the_native_plugin_provides_it() {
+    let remote_repo = tempdir().unwrap();
+    let sha = create_marketplace_repo(remote_repo.path());
+    let config = Config {
+        version: 1,
+        usage: Default::default(),
+        defaults: Defaults {
+            targets: vec![Target::Claude, Target::Cursor],
+        },
+        sources: vec![SourceConfig {
+            name: "techguys".into(),
+            repo: remote_repo.path().to_string_lossy().to_string(),
+            plugins: vec!["engineering".into()],
+            commands: true,
+            ..Default::default()
+        }],
+    };
+    let plugin_cache = |home: &Path| {
+        let cache = home.join(".claude/plugins/cache/techguys/engineering").join(&sha[..12]);
+        fs::create_dir_all(cache.join("skills/grilling")).unwrap();
+        fs::copy(
+            remote_repo.path().join("plugins/engineering/skills/grilling/SKILL.md"),
+            cache.join("skills/grilling/SKILL.md"),
+        )
+        .unwrap();
+        fs::create_dir_all(cache.join("commands")).unwrap();
+        fs::copy(
+            remote_repo.path().join("plugins/engineering/commands/build.md"),
+            cache.join("commands/build.md"),
+        )
+        .unwrap();
+        cache
+    };
+
+    // Laptop: engineering@techguys is installed natively.
+    let laptop = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(laptop.path());
+    write_installed_plugin(&paths, "engineering@techguys", &plugin_cache(laptop.path()), &sha);
+    let mut lock = Lockfile::default();
+    let mut state = MachineState::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+    let report = run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert!(report.actions.iter().all(|a| a.target != Target::Claude), "{report:?}");
+    assert!(!paths.skill_install_path(Target::Claude, "grilling").exists());
+    assert!(paths.skill_install_path(Target::Cursor, "grilling").exists());
+    let st = build_status(&paths, &config, &lock, &state, false, false).unwrap();
+    for row in st.rows.iter().filter(|r| r.source == "techguys") {
+        assert_eq!(row.cells[&Target::Claude].state, CellState::Plugin, "{}", row.name);
+    }
+
+    // A plugin with another name that has a skill called `grilling` does not count.
+    let other = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(other.path());
+    write_installed_plugin(&paths, "grill-kit@elsewhere", &plugin_cache(other.path()), &sha);
+    let mut lock = Lockfile::default();
+    let mut state = MachineState::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+    run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert!(paths.skill_install_path(Target::Claude, "grilling").join("SKILL.md").is_file());
+
+    // Cloud: no native plugin, so Claude gets the copies.
+    let cloud = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(cloud.path());
+    let mut lock = Lockfile::default();
+    let mut state = MachineState::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+    run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert!(paths.skill_install_path(Target::Claude, "grilling").join("SKILL.md").is_file());
+    assert!(paths.command_install_path(Target::Claude, "build").unwrap().is_file());
+    let st = build_status(&paths, &config, &lock, &state, false, false).unwrap();
+    let grilling = st.rows.iter().find(|r| r.name == "grilling").unwrap();
+    assert_eq!(grilling.cells[&Target::Claude].state, CellState::Synced);
+
+    // The plugin gets installed later: the next sync removes librarian's copies, so it loads once.
+    write_installed_plugin(&paths, "engineering@techguys", &plugin_cache(cloud.path()), &sha);
+    let report = run_sync(&paths, &config, &lock, &mut state, SyncOptions::default()).unwrap();
+    assert_eq!(report.count(SyncActionKind::Pruned), 2, "{report:?}");
+    assert!(!paths.skill_install_path(Target::Claude, "grilling").exists());
+    assert!(!paths.command_install_path(Target::Claude, "build").unwrap().exists());
+}
