@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/techguysServers/the-librarian/compare/v1.8.0...v1.9.0) (2026-12-17)
+
+
+### Features
+
+* skip the Claude copy of what Claude's native plugin already loads ([#23](https://github.com/techguysServers/the-librarian/issues/23)) ([7692872](https://github.com/techguysServers/the-librarian/commit/7692872cb532211f2ca0674a4a012a7ae1ea3595))
+
 ## [1.8.0](https://github.com/techguysServers/the-librarian/compare/v1.7.0...v1.8.0) (2026-12-15)
 
 
