@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.13.0](https://github.com/techguysServers/the-librarian/compare/v1.12.0...v1.13.0) (2026-12-21)
+
+
+### Features
+
+* report how long the agents were working ([#31](https://github.com/techguysServers/the-librarian/issues/31)) ([7f5223d](https://github.com/techguysServers/the-librarian/commit/7f5223d76917c8587c0f5d50142b882a38ccaddc))
+
 ## [1.12.0](https://github.com/techguysServers/the-librarian/compare/v1.11.0...v1.12.0) (2026-12-21)
 
 
