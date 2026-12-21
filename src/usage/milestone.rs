@@ -8,9 +8,12 @@ use std::time::Duration;
 
 const ME: &str = "/api/agent-usage/me";
 const PUSH: &str = "/api/agent-usage";
+const HEALTH: &str = "/api/agent-usage/health";
 const DEVICE: &str = "/api/agent-usage/device";
 const DEVICE_TOKEN: &str = "/api/agent-usage/device/token";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// A health report runs while the session waits to start.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An answer from Milestone: its status and JSON body (`null` when the body is not JSON).
 #[derive(Debug, Clone)]
@@ -79,6 +82,20 @@ impl Client {
             .header("Content-Type", "application/json")
             .send(body);
         self.read(r, "push")
+    }
+
+    /// `POST /api/agent-usage/health`: how a cloud session started.
+    pub fn health(&self, token: &str, body: &str) -> Result<Response> {
+        let r = self
+            .agent
+            .post(&self.url(HEALTH))
+            .config()
+            .timeout_global(Some(HEALTH_TIMEOUT))
+            .build()
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .send(body);
+        self.read(r, "health")
     }
 
     /// `POST /api/agent-usage/device`: start a device-code approval.

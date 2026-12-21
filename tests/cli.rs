@@ -1692,6 +1692,147 @@ fn cloud_session_installs_team_skills_published_since_the_config_was_saved() {
     assert!(h.join(".claude/skills/demo-video/SKILL.md").is_file(), "pull keeps the team's latest skills: {out}");
 }
 
+/// The health reports a fake Milestone received.
+fn health_reports(server: &fake::Server) -> Vec<serde_json::Value> {
+    let log = server.requests.lock().unwrap();
+    log.iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/agent-usage/health")
+        .inspect(|r| assert_eq!(r.auth, format!("Bearer {GOOD}")))
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect()
+}
+
+#[test]
+fn cloud_session_reports_its_health() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let work = h.join("work");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    git(&work, &["remote", "add", "origin", "https://github.com/Acme/App.git"]);
+    let hook = serde_json::json!({ "session_id": "sess-1", "cwd": work, "source": "startup" }).to_string();
+    let server = fake::Server::start(|_| (200, r#"{"v":1}"#.into()));
+    let env = |usage: &'static str| {
+        [
+            ("LIBRARIAN_MILESTONE_URL", server.url.clone()),
+            ("LIBRARIAN_USAGE_TOKEN", usage.to_string()),
+            ("LIBRARIAN_NO_UPDATE_CHECK", "1".to_string()),
+            ("CLAUDE_CODE_REMOTE", "true".to_string()),
+            ("SECRET_TEST_TOKEN", "ghp_never_sent".to_string()),
+        ]
+    };
+    let log = || fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
+    let run = |remote: &str, usage: &'static str, stdin: Option<&str>| {
+        let env = env(usage);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (code, out, err) =
+            librarian_with(h, &["cloud", "session", "--remote", remote, "--token-env", "SECRET_TEST_TOKEN"], &env, stdin);
+        assert_eq!(code, 0, "{out}{err}");
+        out
+    };
+
+    // The config cannot be cloned: the session goes on, and the report says why.
+    let missing = h.join("no-such-repo").to_string_lossy().into_owned();
+    let out = run(&missing, GOOD, Some(&hook));
+    assert!(out.starts_with("librarian: setup failed ("), "{out}");
+    let sent = health_reports(&server);
+    assert_eq!(sent.len(), 1, "{}", log());
+    let r = &sent[0];
+    assert_eq!((r["v"].as_u64(), r["host"].as_str(), r["remote"].as_bool()), (Some(1), Some("cloud"), Some(true)));
+    assert_eq!((r["session_id"].as_str(), &r["repos"]), (Some("sess-1"), &serde_json::json!(["acme/app"])));
+    assert_eq!((r["update"]["status"].as_str(), r["sync"]["status"].as_str()), (Some("off"), Some("failed")));
+    assert_eq!(r["github_token"], true);
+    let error = r["sync"]["error"].as_str().unwrap();
+    assert!(error.contains("~/no-such-repo") || error.contains("~\\no-such-repo"), "the home folder is not sent: {error}");
+    assert!(!r.to_string().contains("ghp_never_sent"), "{r}");
+
+    // Then it can.
+    let repo = tempdir().unwrap();
+    let remote = config_repo(repo.path());
+    run(&remote, GOOD, Some(&hook));
+    let sent = health_reports(&server);
+    assert_eq!((sent.len(), sent[1]["sync"]["status"].as_str()), (2, Some("ok")), "{}", log());
+    assert!(log().contains("health reported to"), "{}", log());
+
+    // Not a hook, no usage token, or an excluded repo: nothing is sent, and the log says so.
+    run(&remote, GOOD, Some(""));
+    assert!(log().contains("not run as a SessionStart hook"), "{}", log());
+    run(&remote, "", Some(&hook));
+    assert!(log().contains("no usage token"), "{}", log());
+    write(&repo.path().join("librarian.toml"), "version = 1\n\n[usage]\nexclude = [\"acme/*\"]\n");
+    commit_all(repo.path(), "exclude");
+    run(&remote, GOOD, Some(&hook));
+    assert!(log().contains("[usage] exclude"), "{}", log());
+    assert_eq!(health_reports(&server).len(), 2);
+}
+
+#[test]
+fn a_milestone_that_refuses_health_does_not_disturb_the_session() {
+    let home = tempdir().unwrap();
+    let repo = tempdir().unwrap();
+    let remote = config_repo(repo.path());
+    // What a Milestone from before the health route answers to a usage token.
+    let server = fake::Server::start(|_| (403, r#"{"error":"This token can only report usage"}"#.into()));
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", GOOD), ("LIBRARIAN_NO_UPDATE_CHECK", "1")];
+    let args = ["cloud", "session", "--remote", remote.as_str()];
+    let (code, out, _) = librarian_with(home.path(), &args, &env, Some(r#"{"session_id":"s","cwd":"/"}"#));
+    assert_eq!((code, out.lines().next()), (0, Some("librarian: skills synced")), "{out}");
+    let log = fs::read_to_string(home.path().join(".local/share/librarian/cloud-session.log")).unwrap();
+    assert!(log.contains("This token can only report usage (HTTP 403)"), "{log}");
+}
+
+#[test]
+fn usage_push_sends_the_skills_used_and_catches_up_once() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let fx = usage_fixture(h);
+    write(&h.join(".claude/skills/ui/SKILL.md"), "---\nname: ui\ndescription: Our UI rules.\n---\nBody\n");
+    write(&h.join(".claude/commands/plan.md"), "Plan it\n");
+    let line = |v: serde_json::Value| {
+        let mut v = v;
+        v["sessionId"] = fx.sid.clone().into();
+        v["timestamp"] = fx.hour1.clone().into();
+        v.to_string()
+    };
+    let typed = |uuid: &str, name: &str| {
+        line(serde_json::json!({ "type": "user", "uuid": uuid, "message": { "content": format!("<command-name>/{name}</command-name>\n<command-args>private words</command-args>") } }))
+    };
+    let tool = line(serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Skill", "input": { "skill": "ui", "args": "private words" } }] } }));
+    let mut text = fs::read_to_string(&fx.main_file).unwrap();
+    // The same call written twice counts once.
+    for l in [&tool, &tool, &typed("u1", "ui"), &typed("u2", "plan"), &typed("u3", "clear")] {
+        text.push_str(l);
+        text.push('\n');
+    }
+    write(&fx.main_file, &text);
+
+    // Milestone accepted everything already, from a librarian that sent no skills.
+    let server = milestone(|_, _| accept(&[]));
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", GOOD)];
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let checked = serde_json::json!({ "sessions": { fx.sid.clone(): { "hash": "old", "checked_at": later }, fx.other.clone(): { "hash": "old", "checked_at": later } } });
+    write(&h.join(".local/share/librarian/usage-state.json"), &checked.to_string());
+
+    let (code, out, err) = librarian_with(h, &["usage", "push", "--json"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+    let pushes = server.pushes();
+    assert_eq!(pushes.len(), 1);
+    let hour = fx.hour1.as_str();
+    assert_eq!(
+        session(&pushes[0], &fx.sid)["skills"],
+        serde_json::json!([
+            { "hour": hour, "kind": "skill", "name": "ui", "uses": 2, "last_at": hour },
+            { "hour": hour, "kind": "command", "name": "plan", "uses": 1, "last_at": hour },
+        ])
+    );
+    assert!(session(&pushes[0], &fx.other).get("skills").is_none(), "left out when there are none");
+    assert!(!pushes[0].to_string().contains("private words"));
+
+    // Once: the next push reads only what changed.
+    let (_, out, _) = librarian_with(h, &["usage", "push", "--json"], &env, None);
+    assert_eq!(json_of(&out)["sessions_read"], 0, "{out}");
+}
+
 #[cfg(unix)]
 #[test]
 fn cloud_session_updates_first_and_lets_the_new_binary_finish() {

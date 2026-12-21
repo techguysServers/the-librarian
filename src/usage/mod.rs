@@ -1,9 +1,11 @@
 //! `librarian usage`: Claude Code token usage, aggregated per session x UTC hour x model x agent,
 //! pushed to Milestone. The contract with the server is `docs/specs/usage-reporting.md`
-//! (protocol v1). Nothing but counts and session metadata is sent: never prompts, replies, file
-//! paths (only the last folder name), tool inputs or outputs.
+//! (protocol v1). Nothing but counts, the names of the skills and commands used, and session
+//! metadata is sent: never prompts, replies, file paths (only the last folder name), tool inputs
+//! or outputs. `health.rs` reports how a cloud session started.
 
 pub mod claude;
+pub mod health;
 pub mod milestone;
 pub mod state;
 
@@ -14,8 +16,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use crate::config::UsageConfig;
+use crate::config::{ArtifactKind, UsageConfig};
 use crate::paths::LibrarianPaths;
+use crate::stats::KnownNames;
 use claude::TranscriptFile;
 use milestone::{Client, Response};
 use state::{Endpoint, Machine, Token, UsageState};
@@ -90,6 +93,12 @@ struct Request {
     tokens: Tokens,
 }
 
+struct SkillEvent {
+    at: DateTime<Utc>,
+    name: String,
+    typed: bool,
+}
+
 struct Activity {
     turns: u64,
     first: DateTime<Utc>,
@@ -123,6 +132,8 @@ impl Fields {
 pub struct SessionAcc {
     /// One usage per request id, the last line seen winning.
     requests: HashMap<String, Request>,
+    /// One use per tool call or typed command.
+    skills: HashMap<String, SkillEvent>,
     activity: BTreeMap<DateTime<Utc>, Activity>,
     first_at: Option<DateTime<Utc>>,
     last_at: Option<DateTime<Utc>>,
@@ -167,6 +178,10 @@ impl SessionAcc {
 
     pub(crate) fn request(&mut self, key: String, at: DateTime<Utc>, model: &str, agent: Agent, tokens: Tokens) {
         self.requests.insert(key, Request { at, model: model.to_string(), agent, tokens });
+    }
+
+    pub(crate) fn skill(&mut self, key: String, at: DateTime<Utc>, name: String, typed: bool) {
+        self.skills.insert(key, SkillEvent { at, name, typed });
     }
 }
 
@@ -215,6 +230,12 @@ impl Aggregator {
                     .iter()
                     .map(|(hour, a)| ActivityRow { hour: *hour, turns: a.turns, first_at: a.first, last_at: a.last })
                     .collect();
+                let mut skills: Vec<SkillUse> = acc
+                    .skills
+                    .into_values()
+                    .map(|e| SkillUse { at: e.at, name: e.name.chars().take(200).collect(), typed: e.typed })
+                    .collect();
+                skills.sort();
                 Some(SessionData {
                     id,
                     entrypoint: pick(&acc.main.entrypoint, &acc.any.entrypoint),
@@ -225,6 +246,7 @@ impl Aggregator {
                     last_at,
                     usage: buckets.into_values().collect(),
                     activity,
+                    skills,
                 })
             })
             .collect()
@@ -257,6 +279,55 @@ pub struct ActivityRow {
     pub last_at: DateTime<Utc>,
 }
 
+/// One use of a skill or command, as the transcript names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkillUse {
+    pub at: DateTime<Utc>,
+    pub name: String,
+    /// Typed as `/name` by the user, not called with the Skill tool.
+    pub typed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SkillBucket {
+    #[serde(serialize_with = "ser_iso")]
+    pub hour: DateTime<Utc>,
+    pub kind: ArtifactKind,
+    pub name: String,
+    pub uses: u64,
+    #[serde(serialize_with = "ser_iso")]
+    pub last_at: DateTime<Utc>,
+}
+
+/// Count uses per hour, kind and name. A typed name that is neither a skill nor a command here
+/// is a built-in like `/clear`, and is left out.
+pub fn skill_buckets(uses: &[SkillUse], known: &KnownNames) -> Vec<SkillBucket> {
+    let mut out: BTreeMap<(DateTime<Utc>, ArtifactKind, &str), SkillBucket> = BTreeMap::new();
+    for u in uses {
+        let base = crate::stats::base_name(&u.name);
+        let kind = if known.skills.contains(&base) {
+            ArtifactKind::Skill
+        } else if known.commands.contains(&base) {
+            ArtifactKind::Command
+        } else if u.typed {
+            continue;
+        } else {
+            ArtifactKind::Skill
+        };
+        let hour = hour_of(u.at);
+        let b = out.entry((hour, kind, &u.name)).or_insert_with(|| SkillBucket {
+            hour,
+            kind,
+            name: u.name.clone(),
+            uses: 0,
+            last_at: u.at,
+        });
+        b.uses += 1;
+        b.last_at = b.last_at.max(u.at);
+    }
+    out.into_values().collect()
+}
+
 /// One session, read from its transcripts. `cwd` stays on this machine: only its last segment
 /// (`folder`) is sent.
 #[derive(Debug, Clone)]
@@ -270,6 +341,7 @@ pub struct SessionData {
     pub last_at: DateTime<Utc>,
     pub usage: Vec<UsageBucket>,
     pub activity: Vec<ActivityRow>,
+    pub skills: Vec<SkillUse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -287,10 +359,13 @@ pub struct SessionPayload {
     pub last_at: DateTime<Utc>,
     pub usage: Vec<UsageBucket>,
     pub activity: Vec<ActivityRow>,
+    /// Left out when empty, so a session without skills keeps the hash it was accepted with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillBucket>,
 }
 
 impl SessionPayload {
-    pub fn new(d: &SessionData, repo: Option<String>) -> Self {
+    pub fn new(d: &SessionData, repo: Option<String>, known: &KnownNames) -> Self {
         Self {
             tool: TOOL,
             session_id: d.id.chars().take(200).collect(),
@@ -303,6 +378,7 @@ impl SessionPayload {
             last_at: d.last_at,
             usage: d.usage.clone(),
             activity: d.activity.clone(),
+            skills: skill_buckets(&d.skills, known),
         }
     }
 
@@ -538,6 +614,7 @@ struct StateChanges {
     version_error: Option<Option<String>>,
     pushed: bool,
     scanned: bool,
+    caught_up: bool,
 }
 
 impl StateChanges {
@@ -571,6 +648,9 @@ impl StateChanges {
         }
         if self.pushed {
             s.last_push = Some(now);
+        }
+        if self.caught_up {
+            s.format = state::FORMAT;
         }
         if self.scanned {
             s.last_scan = Some(scan_start);
@@ -608,8 +688,14 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
     let scan_start = Utc::now();
     let st = UsageState::load(paths);
     let files = claude::list_files(&claude::projects_dir(paths));
+    let catch_up = opts.session.is_none() && st.format < state::FORMAT && opts.since >= Duration::days(PUSH_DAYS);
     let select = match &opts.session {
         Some(id) => Select::Session(id),
+        // The first push of a librarian that sends more than the last one did reads the last 30
+        // days again, whatever was accepted, so Milestone gets the new part for them too.
+        None if catch_up => {
+            Select::Since { cutoff: scan_start - opts.since.max(Duration::days(BACKFILL_DAYS)), state: None }
+        }
         None => Select::Since { cutoff: scan_start - opts.since, state: Some(&st) },
     };
     let (sessions, candidates) = collect(&files, &select);
@@ -624,6 +710,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
     let found: BTreeSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     changes.checked.extend(candidates.iter().filter(|c| !found.contains(c.as_str())).cloned());
 
+    let known = KnownNames::load(paths);
     let mut repos = RepoResolver::default();
     let mut to_send = Vec::new();
     for d in &sessions {
@@ -634,7 +721,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
             changes.checked.push(d.id.clone());
             continue;
         }
-        let payload = SessionPayload::new(d, repo);
+        let payload = SessionPayload::new(d, repo, &known);
         let hash = payload.hash();
         if st.sessions.get(&d.id).and_then(|s| s.hash.as_deref()) == Some(hash.as_str()) {
             report.unchanged += 1;
@@ -713,6 +800,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
             changes.version_error = Some(None);
         }
     }
+    changes.caught_up = catch_up && report.errors.is_empty();
     changes.last_error = Some(report.errors.last().cloned());
     if report.errors.is_empty() && report.sent == 0 {
         // Nothing to send is not a new error, and not a reason to forget an old one either.
@@ -1024,6 +1112,34 @@ mod tests {
         assert_eq!(normalize_remote("file:///srv/git/a/repo.git"), None);
         assert_eq!(normalize_remote("https://github.com/only"), None);
         assert_eq!(normalize_remote(""), None);
+    }
+
+    #[test]
+    fn skills_are_counted_per_hour_and_builtins_left_out() {
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let known = KnownNames { skills: ["ui".to_string()].into(), commands: ["plan".to_string()].into() };
+        let u = |t: &str, name: &str, typed| SkillUse { at: at(t), name: name.into(), typed };
+        let got = skill_buckets(
+            &[
+                u("2026-12-01T10:05:00Z", "engineering:ui", false),
+                u("2026-12-01T10:40:00Z", "engineering:ui", true),
+                u("2026-12-01T11:00:00Z", "engineering:ui", false),
+                u("2026-12-01T10:00:00Z", "engineering:plan", true),
+                u("2026-12-01T10:00:00Z", "clear", true),
+                u("2026-12-01T10:00:00Z", "removed-since", false),
+            ],
+            &known,
+        );
+        let got: Vec<String> = got.iter().map(|b| format!("{} {} {} {}", iso(&b.hour), b.kind, b.name, b.uses)).collect();
+        assert_eq!(
+            got,
+            [
+                "2026-12-01T10:00:00Z skill engineering:ui 2",
+                "2026-12-01T10:00:00Z skill removed-since 1",
+                "2026-12-01T10:00:00Z command engineering:plan 1",
+                "2026-12-01T11:00:00Z skill engineering:ui 1",
+            ]
+        );
     }
 
     #[test]

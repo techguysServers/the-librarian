@@ -23,7 +23,7 @@ use the_librarian::state::MachineState;
 use the_librarian::status::RemoteCheck;
 use the_librarian::sync::{SyncOptions, SyncReport};
 use the_librarian::usage::state::{self as usage_state, Machine, Token};
-use the_librarian::usage::{self, PushOptions, ShowBy};
+use the_librarian::usage::{self, PushOptions, ShowBy, health};
 use the_librarian::{
     builtin, claude_settings, cloud, explain, git, output, papercut, report, scaffold, self_update, stats, status, sync, worktree,
 };
@@ -1249,6 +1249,17 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
     note(&format!("librarian {} cloud session, remote {remote}", self_update::CURRENT));
 
     // 1. The latest release, then the rest of the work by that binary.
+    let mut update = health::Update {
+        status: if updated_from.is_some() {
+            "updated"
+        } else if self_update::check_disabled() {
+            "off"
+        } else {
+            "current"
+        },
+        from: updated_from.clone(),
+        error: None,
+    };
     if updated_from.is_none() && !self_update::check_disabled() {
         match self_update::latest(std::time::Duration::from_secs(10)) {
             Ok(latest) if self_update::is_newer(&latest, self_update::CURRENT) => {
@@ -1263,22 +1274,34 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
                             .status();
                         match rerun {
                             Ok(_) => return ExitCode::SUCCESS,
-                            Err(e) => note(&format!("could not run the new binary: {e}; continuing with this one")),
+                            Err(e) => {
+                                update.status = "failed";
+                                update.error = Some(format!("could not run the new binary: {e}"));
+                                note(&format!("could not run the new binary: {e}; continuing with this one"));
+                            }
                         }
                     }
-                    Err(e) => note(&format!("update to {latest} failed: {e:#}")),
+                    Err(e) => {
+                        update.status = "failed";
+                        update.error = Some(format!("update to {latest}: {e:#}"));
+                        note(&format!("update to {latest} failed: {e:#}"));
+                    }
                 }
             }
             Ok(latest) => note(&format!("latest release is {latest}: up to date")),
-            Err(e) => note(&format!("could not check for a newer release: {e:#}")),
+            Err(e) => {
+                update.status = "failed";
+                update.error = Some(format!("could not check for a newer release: {e:#}"));
+                note(&format!("could not check for a newer release: {e:#}"));
+            }
         }
     }
 
     // 2. Token, config, sync.
+    let token_set = std::env::var(token_env).is_ok_and(|v| !v.trim().is_empty());
     let result = (|| -> Result<i32> {
         cloud::validate_remote(remote)?;
         cloud::validate_env_name(token_env)?;
-        let token_set = std::env::var(token_env).is_ok_and(|v| !v.trim().is_empty());
         let helper = cloud::credential_helper(token_env);
         if token_set {
             for url in cloud::credential_urls(remote, &[]) {
@@ -1319,10 +1342,20 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
         note(&format!("update:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         let code = out.status.code().unwrap_or(1);
         if code == 1 {
-            bail!("`librarian update` failed");
+            let err = String::from_utf8_lossy(&out.stderr);
+            let why = err.find("error: ").map_or("", |i| err[i + 7..].trim());
+            bail!("`librarian update` failed: {why}");
         }
         Ok(code)
     })();
+
+    // 3. How it went, for the team's Milestone.
+    let synced = match &result {
+        Ok(2) => health::Sync { status: "skipped", error: None },
+        Ok(_) => health::Sync { status: "ok", error: None },
+        Err(e) => health::Sync { status: "failed", error: Some(format!("{e:#}")) },
+    };
+    note(&report_health(paths, update, synced, token_set));
 
     match result {
         Ok(code) => {
@@ -1349,6 +1382,36 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
         print!("{}", String::from_utf8_lossy(&out.stdout));
     }
     ExitCode::SUCCESS
+}
+
+/// Send the session's health to Milestone, when this environment has a usage token and the
+/// command runs as a hook. Returns the log line: nothing here may fail or delay the session by
+/// more than a few seconds.
+fn report_health(paths: &LibrarianPaths, update: health::Update, sync: health::Sync, github_token: bool) -> String {
+    let Some(token) = usage_state::find_token(paths) else {
+        return format!("health not reported: no usage token ({})", usage_state::TOKEN_ENV);
+    };
+    let Some(hook) = health::read_hook() else {
+        return "health not reported: not run as a SessionStart hook".into();
+    };
+    // Without a config yet (the clone failed) there is no `exclude` to read. A config that is
+    // there and invalid may have one: the report then goes without the repos.
+    let config = usage_config(paths);
+    let setup = usage::Setup::new(paths, config.as_ref().unwrap_or(&UsageConfig::default()));
+    let Some(mut report) = health::build(&setup, &hook, update, sync, github_token) else {
+        return "health not reported: this session's repos are in `[usage] exclude`".into();
+    };
+    if config.is_err() {
+        report.repos.clear();
+    }
+    let sent = serde_json::to_string(&report)
+        .map_err(anyhow::Error::from)
+        .and_then(|body| setup.client().health(&token.value, &body));
+    match sent {
+        Ok(r) if r.ok() => format!("health reported to {}", setup.endpoint.url),
+        Ok(r) => format!("health not reported: Milestone answered {}", r.error_message()),
+        Err(e) => format!("health not reported: {e:#}"),
+    }
 }
 
 fn cmd_claude_settings(paths: &LibrarianPaths, apply: bool, usage_hook: bool, json: bool) -> Result<ExitCode> {
