@@ -222,6 +222,8 @@ librarian init --remote https://github.com/<you>/librarian-config.git && librari
 - `GH_TOKEN` should be a fine-grained token with read-only **Contents** access to your config repo
   and to the private repos it lists. Store it as a secret of the environment, never in a file.
 - `librarian` hides `user:token@` in any git error it prints.
+- Behind a proxy that re-signs HTTPS? `librarian` trusts the certificates in the file
+  `SSL_CERT_FILE` names. Claude Code cloud sets it for you.
 - No home folder, or a read-only one? Point `LIBRARIAN_HOME` at a writable folder.
 
 **Claude Code cloud sessions** (claude.ai/code): the environment's setup script runs once per

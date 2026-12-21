@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::sync::Once;
 use std::time::Duration;
 
 const ME: &str = "/api/agent-usage/me";
@@ -41,18 +40,9 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str) -> Self {
-        static PROVIDER: Once = Once::new();
-        // ring, not aws-lc-rs: it builds with a plain C compiler for the static musl Linux
-        // release targets (aws-lc-rs wants cmake there). rustls marks it deprecated only for
-        // lacking post-quantum key exchange.
-        #[allow(deprecated)]
-        PROVIDER.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = crate::http::config()
             .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
-            .user_agent(format!("librarian/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
         Self { base: base.trim_end_matches('/').to_string(), agent }

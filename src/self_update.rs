@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
 use std::time::Duration as StdDuration;
 
 use crate::paths::LibrarianPaths;
@@ -124,17 +123,10 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 /// `redirects` 0 returns a 3xx as is, which the version check reads.
 fn agent(timeout: StdDuration, redirects: u32) -> ureq::Agent {
-    static PROVIDER: Once = Once::new();
-    // ring, as in the Milestone client (it builds for the static musl targets).
-    #[allow(deprecated)]
-    PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    ureq::Agent::config_builder()
+    crate::http::config()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(redirects)
-        .user_agent(format!("librarian/{CURRENT}"))
         .build()
         .into()
 }
