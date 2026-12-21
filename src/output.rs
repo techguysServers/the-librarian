@@ -429,6 +429,52 @@ pub fn print_explain(e: &crate::explain::Explanation) {
     row(&format!("Used ({}d)", e.usage_days), usage);
 }
 
+pub fn print_logged(l: &crate::papercut::Logged) {
+    let p = &l.papercut;
+    let what = if l.created {
+        "Papercut logged".to_string()
+    } else if l.came_back {
+        format!("It came back after being closed: open again, seen {} times", p.count)
+    } else {
+        format!("Already on file, now seen {} times", p.count)
+    };
+    println!("{} {what}: {} ({})", "ok".green().bold(), p.title, p.id);
+    println!("   {}", p.file.display());
+}
+
+/// `closed`: how many closed papercuts were left out.
+pub fn print_papercuts(found: &crate::papercut::Papercuts, closed: usize) {
+    if found.items.is_empty() {
+        println!("No open papercuts.");
+    } else {
+        let mut t = Table::new();
+        t.load_preset(UTF8_FULL_CONDENSED).set_content_arrangement(ContentArrangement::Dynamic);
+        t.set_header(vec!["Id", "Title", "Seen", "Last seen", "State", "Owner"]);
+        for p in &found.items {
+            let state = match p.outcome {
+                Some(o) => o.as_str().to_string(),
+                None if p.reopened > 0 => format!("{} (came back)", p.status),
+                None => p.status.clone(),
+            };
+            t.add_row(vec![
+                Cell::new(&p.id),
+                Cell::new(&p.title),
+                Cell::new(p.count),
+                Cell::new(short_date(p.last_seen)),
+                Cell::new(state),
+                Cell::new(p.owner.as_deref().unwrap_or("-")),
+            ]);
+        }
+        println!("{t}");
+    }
+    if closed > 0 {
+        println!("{}", format!("{closed} closed (--all shows them)").dimmed());
+    }
+    for file in &found.skipped {
+        println!("{} {} has no frontmatter with a title, skipped", "note:".cyan(), file.display());
+    }
+}
+
 pub fn print_stats(r: &crate::stats::StatsReport) {
     println!("{}", "Context: what each CLI loads before you type (skill names + descriptions)".bold());
     let mut t = Table::new();

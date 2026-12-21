@@ -220,6 +220,17 @@ fn skill_md_reads(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Last change of the oldest session log in the window: how far back the usage counts really go.
+pub fn oldest_log(paths: &LibrarianPaths, days: u32) -> Option<DateTime<Utc>> {
+    let since = Utc::now() - Duration::days(days as i64);
+    [paths.home_dir.join(".claude").join("projects"), paths.home_dir.join(".codex").join("sessions")]
+        .iter()
+        .flat_map(|dir| recent_jsonl(dir, since))
+        .filter_map(|f| fs::metadata(f).ok()?.modified().ok())
+        .min()
+        .map(DateTime::<Utc>::from)
+}
+
 pub fn collect_usage(paths: &LibrarianPaths, days: u32) -> Usage {
     let since = Utc::now() - Duration::days(days as i64);
     let (mut events, claude_sessions) =
