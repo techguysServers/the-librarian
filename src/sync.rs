@@ -335,7 +335,7 @@ fn resolve_git_commit(
     lock: &Lockfile,
     update_sources: Option<&BTreeSet<String>>,
 ) -> Result<String> {
-    git::ensure_cloned(&source.repo, repo_dir)
+    let just_cloned = git::ensure_cloned(&source.repo, repo_dir)
         .with_context(|| format!("Failed to clone source '{}'", source.name))?;
 
     let should_update = match update_sources {
@@ -344,7 +344,8 @@ fn resolve_git_commit(
     };
 
     if should_update {
-        return git::checkout_latest(repo_dir, source.git_ref.as_deref())
+        return (if just_cloned { Ok(()) } else { git::fetch_origin(repo_dir) })
+            .and_then(|()| git::checkout_fetched(repo_dir, source.git_ref.as_deref()))
             .with_context(|| format!("Failed to update source '{}'", source.name));
     }
     let locked = &lock.sources[&source.name];
