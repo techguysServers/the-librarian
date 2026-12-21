@@ -1769,3 +1769,89 @@ chmod +x "$2/bin/librarian.new" && mv "$2/bin/librarian.new" "$2/bin/librarian"
     let args = fs::read_to_string(&args_file).unwrap();
     assert!(args.starts_with("install the-librarian --locked --quiet --force --version 99.0.0 --root "), "{args}");
 }
+
+// `librarian papercut` and `librarian report`.
+
+#[test]
+fn a_correction_is_logged_counted_closed_and_reported() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let repo = h.join("work");
+    fs::create_dir_all(&repo).unwrap();
+
+    // No librarian.toml needed.
+    let (code, out, err) = librarian(h, &["papercut", "list"]);
+    assert_eq!((code, out.trim()), (0, "No open papercuts."), "{err}");
+
+    let add = ["papercut", "add", "Sync: exits 0 on error", "--target", "sync", "--happened", "exit 0", "--json"];
+    let (code, out, err) = librarian(h, &add);
+    assert_eq!(code, 0, "{err}");
+    let first: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&first["created"], &first["papercut"]["id"]), (&true.into(), &"sync-exits-0-on-error".into()));
+    assert!(!err.contains("container"), "{err}");
+
+    let (_, out, _) = librarian(h, &add);
+    let again: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&again["created"], &again["papercut"]["count"]), (&false.into(), &2.into()));
+
+    // Closing without the evidence is refused and changes nothing.
+    let file = first["papercut"]["file"].as_str().unwrap();
+    let before = fs::read_to_string(file).unwrap();
+    let (code, _, err) = librarian(h, &["papercut", "close", "sync-exits-0-on-error", "--as", "check"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--link"), "{err}");
+    assert_eq!(fs::read_to_string(file).unwrap(), before);
+
+    let (code, _, err) =
+        librarian(h, &["papercut", "close", "sync-exits-0-on-error", "--as", "check", "--link", "tests/cli.rs"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, out, _) = librarian(h, &["papercut", "list"]);
+    assert!(out.contains("1 closed (--all shows them)"), "{out}");
+
+    let (code, out, err) = librarian(h, &["report"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("| 1 | 1 | 0 | 0 | 0 |"), "{out}");
+    assert!(out.contains("nothing to tell from"), "{out}");
+
+    // It comes back: open again, and the report says the check did not hold.
+    let (code, out, _) = librarian(h, &["papercut", "seen", "sync-exits-0-on-error", "--note", "on Windows"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("came back"), "{out}");
+    let (_, out, _) = librarian(h, &["report"]);
+    assert!(out.contains("seen 3 times, came back after being closed"), "{out}");
+}
+
+#[test]
+fn a_papercut_in_the_cloud_says_it_will_be_lost() {
+    let home = tempdir().unwrap();
+    let env = [("CLAUDE_CODE_REMOTE", "true")];
+    let (code, out, err) = librarian_with(home.path(), &["papercut", "add", "x", "--json"], &env, None);
+    assert_eq!(code, 0, "{err}");
+    assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok(), "{out}");
+    assert!(err.contains("file it in the issue tracker too"), "{err}");
+}
+
+#[test]
+fn the_report_lists_only_unused_skills_that_logs_can_vouch_for() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: Does {name}\n---\n\nBody\n");
+    for name in ["used", "idle"] {
+        write(&h.join(format!(".claude/skills/{name}/SKILL.md")), &skill(name));
+    }
+    write(&h.join(".cursor/skills/cursor-only/SKILL.md"), &skill("cursor-only"));
+    let now = chrono::Utc::now().to_rfc3339();
+    write(
+        &h.join(".claude/projects/p/s.jsonl"),
+        &format!(
+            r#"{{"timestamp":"{now}","message":{{"content":[{{"type":"tool_use","id":"a","name":"Skill","input":{{"skill":"used"}}}}]}}}}"#
+        ),
+    );
+    let (code, out, err) = librarian(h, &["report", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let unused: Vec<&str> =
+        report["skills"]["unused"].as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap()).collect();
+    assert_eq!(unused, ["idle"]);
+    assert!(report["skills"]["logs_from"].is_string(), "{out}");
+}

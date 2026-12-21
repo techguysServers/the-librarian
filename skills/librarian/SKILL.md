@@ -1,6 +1,6 @@
 ---
 name: librarian
-description: Create, copy, test and save the user's own AI skills, slash commands and rules, and inspect what is installed across Claude Code, Cursor, Codex and Gemini CLI, with the `librarian` CLI. Use when the user wants to make or change a skill, command or rule, copy a team skill to customize it, save or back up their skills, asks which skills they have, why one is not loading, what changed upstream, or what skills cost in context.
+description: Create, copy, test and save the user's own AI skills, slash commands and rules, and inspect what is installed across Claude Code, Cursor, Codex and Gemini CLI, with the `librarian` CLI. Use when the user wants to make or change a skill, command or rule, copy a team skill to customize it, save or back up their skills, asks which skills they have, why one is not loading, what changed upstream, what skills cost in context, or wants a mistake or correction to stay fixed (papercuts).
 metadata:
   version: 1.9.0 # x-release-please-version
 ---
@@ -49,6 +49,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | Is my setup healthy? Why does a skill not load? | `librarian doctor` |
 | What is this skill, where is its file, who uses it? | `librarian explain <name>` (also `/command`, `plugin:name`); read the `Source` file it prints |
 | How much context do skills cost, which are unused? | `librarian stats --days 30` |
+| What became of our corrections, which skills could go? | `librarian report` (markdown to post) |
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
 | Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
 | How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
@@ -65,6 +66,18 @@ A session-start line saying a source has new or changed skills upstream: run `li
 A line saying a newer librarian is available (a `warn:` line, or at session start): run `librarian self-update` without asking (it also syncs), then tell the user in one line, e.g. "Updated librarian 1.4.0 to 1.5.0." In Claude Code cloud, tell the user to rebuild the environment instead (one set up with `librarian cloud setup` updates itself at session start).
 
 In Claude Code cloud only the user sets tokens: never create, store or inject one yourself (no secrets, dummy values or script lines). Pass on the hint `librarian usage status` gives, in two lines. A `librarian.lock` that `sync` changed is normal, not a problem to report. For skills loaded twice, quote `doctor`'s hint; change a source's `targets` only when the user asks.
+
+## Make a correction stick (papercuts)
+
+When the user corrects you on something that will happen again, or a tool or doc costs you retries:
+
+1. `librarian papercut add "<what is broken>" --target <skill|tool|repo> --happened "<error>"`. It
+   counts a repeat by itself. Never include secrets or customer data.
+2. When you fix it, close it with the first of these that is true:
+   - a test, lint rule or CI step can catch it: add it, then `papercut close <id> --as check --link <PR or file>`
+   - it is a fact no check can hold: write one line in the repo's instructions or the skill, then
+     `--as rule --why "<why not a check>"`
+   - neither is worth it: `--as drop --why "<reason>"`
 
 ## Ask first
 

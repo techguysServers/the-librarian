@@ -167,6 +167,40 @@ A sync that changes nothing leaves `librarian.lock` byte-identical, so machines 
 spurious diffs. The `librarian` skill comes from the binary and is never written to
 `librarian.toml` or `librarian.lock`, so machines on different versions don't conflict.
 
+## Shift left: corrections that stay fixed
+
+When you correct an agent, or a tool or doc costs it retries, the fix should outlive the chat. A
+**papercut** is one markdown file in `~/papercuts/` about one such problem, and it can only be
+closed by saying what it became. Prefer them in this order:
+
+| Outcome | Use it when | Needs |
+|---|---|---|
+| `check` | a test, lint rule or CI step can fail when the problem comes back | `--link` to it |
+| `rule` | it is a fact the agent cannot know and no check can hold: a line in the repo's instructions or a skill | `--why` it cannot be a check |
+| `drop` | neither is worth it | `--why` |
+
+```bash
+librarian papercut add "sync exits 0 when the clone fails" --target librarian --happened "exit code 0, no skills"
+librarian papercut list                                    # open ones, most often seen first
+librarian papercut seen sync-exits-0-when-the-clone-fails  # it happened again
+librarian papercut close sync-exits-0-when-the-clone-fails --as check --link https://github.com/o/r/pull/12
+librarian report                                           # what became of them, as markdown
+```
+
+Adding a title that is already on file counts one more sighting. A closed papercut that is seen
+again is opened again, and `list` and `report` say it came back: the check or rule did not hold.
+Files written by hand work too, as long as their frontmatter has a `title`.
+
+The files stay on your machine. `add` replaces your home folder with `~` and removes credentials
+from URLs, but it cannot recognize every secret, so read a papercut before you share it. In Claude
+Code cloud the folder disappears with the container, and `add` and `seen` say so: file the problem
+in your issue tracker too.
+
+`librarian report` prints a summary to paste into an issue or a project update: papercuts logged in
+the last week, what the closed ones became, what is still open, and the skills this machine has not
+used in 60 days. Claude Code deletes old transcripts (after 30 days unless you change
+`cleanupPeriodDays`), so the report says how far back its logs go.
+
 ## Install anywhere: cloud sessions, CI, agent sandboxes
 
 The same three steps work on any machine that has `git` and `curl`, with no prompts:
@@ -248,6 +282,8 @@ token is missing.
 | `librarian doctor [--strict]` | Unknown keys in `librarian.toml`, spec violations, oversized skills, `TODO` descriptions, references to skills that are not installed, a CLI loading the same skill twice (one warning per plugin that duplicates skills, listing them), drift, copies whose original changed, plugin lag, ignored rule files, context cost, Claude Code settings that block librarian (Bash sandbox, file writes), usage reporting (offline checks; `--remote` adds the network ones) |
 | `librarian explain <name>` | One item: source, version, its web page and source file, size, listing cost, where it is installed, what references it, how often it was used |
 | `librarian stats [--days 30]` | Context each CLI pays before you type, usage per skill and command, never-used skills, skills you used that were removed upstream |
+| `librarian papercut add\|list\|seen\|close` | Problems to fix for good, and what each became. See [Shift left](#shift-left-corrections-that-stay-fixed) |
+| `librarian report [--since 7d] [--unused-days 60]` | Markdown summary to post: papercuts and their outcomes, skills unused on this machine |
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
@@ -282,7 +318,7 @@ nothing. `librarian claude-settings --apply` adds what is missing:
 | `sandbox.excludedCommands` | `librarian *` | under the Bash sandbox, `sync`, `update` and `save` must write into `~/.claude/skills` and the like, which Claude Code always write-protects |
 | `sandbox.filesystem.allowWrite` | the data folder (`~/.local/share/librarian`) | `diff` and `status --remote` keep their git cache there |
 | `permissions.additionalDirectories` | the config folder (`~/.config/librarian`) | agents edit personal skills there with Claude Code's file tools, which `blockWritesOutsideWorkingDirectories` otherwise refuses outside the session's folder |
-| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save`, `pull`, `self-update` | no prompt for the everyday commands, and none for an agent that updates librarian |
+| `permissions.allow` | `Bash(librarian <cmd> *)` for `status`, `diff`, `doctor`, `explain`, `stats`, `rules`, `claude-settings`, `sync`, `update`, `new`, `adopt`, `save`, `pull`, `self-update`, `papercut`, `report` | no prompt for the everyday commands, and none for an agent that updates librarian |
 | `permissions.ask` | `Bash(librarian add *)`, `Bash(librarian remove *)`, `Bash(librarian init *)`, `Bash(librarian claude-settings *--apply*)`, and `Bash(librarian <cmd> *--force*)` for `sync`, `update`, `adopt` | these change your sources or overwrite edits, so Claude Code asks first. Ask rules win over allow rules |
 
 It always prints one line about the Stop hook: `Stop hook (usage reporting): wanted, a usage token

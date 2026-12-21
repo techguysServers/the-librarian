@@ -48,7 +48,8 @@ pub fn parse_markdown(input: &str) -> ParsedMarkdown {
     }
 }
 
-fn split_frontmatter(input: &str) -> Option<(&str, &str)> {
+/// The YAML between the `---` lines, and the body after them.
+pub(crate) fn split_frontmatter(input: &str) -> Option<(&str, &str)> {
     let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
     let after_open = trimmed
         .strip_prefix("---\r\n")

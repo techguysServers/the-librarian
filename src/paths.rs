@@ -139,6 +139,12 @@ impl LibrarianPaths {
         if p.is_absolute() { p } else { self.config_dir.join(p) }
     }
 
+    /// Papercuts (`~/papercuts`): in the home folder, where people and agents without librarian
+    /// can find them too.
+    pub fn papercuts_dir(&self) -> PathBuf {
+        self.home_dir.join("papercuts")
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use the_librarian::changes::compare_locks;
-use the_librarian::cli::{Cli, CloudAction, Commands, UsageAction, WorktreeAction};
+use the_librarian::cli::{Cli, CloudAction, Commands, PapercutAction, UsageAction, WorktreeAction};
 use the_librarian::config::{
     ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, UsageConfig, infer_source_name, normalize_repo_url,
     starter_toml,
@@ -25,7 +25,7 @@ use the_librarian::sync::{SyncOptions, SyncReport};
 use the_librarian::usage::state::{self as usage_state, Machine, Token};
 use the_librarian::usage::{self, PushOptions, ShowBy};
 use the_librarian::{
-    builtin, claude_settings, cloud, explain, git, output, scaffold, self_update, stats, status, sync, worktree,
+    builtin, claude_settings, cloud, explain, git, output, papercut, report, scaffold, self_update, stats, status, sync, worktree,
 };
 
 fn main() -> ExitCode {
@@ -108,6 +108,8 @@ fn run() -> Result<ExitCode> {
         Commands::Doctor { remote, strict, json } => cmd_doctor(&paths, remote, strict, json),
         Commands::Explain { name, days, json } => cmd_explain(&paths, &name, days, json),
         Commands::Stats { days, json } => cmd_stats(&paths, days, json),
+        Commands::Papercut { action } => cmd_papercut(&paths, action),
+        Commands::Report { since, unused_days, json } => cmd_report(&paths, &since, unused_days, json),
         Commands::Rules { target } => cmd_rules(&paths, target),
         Commands::ClaudeSettings { apply, usage_hook, json } => cmd_claude_settings(&paths, apply, usage_hook, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
@@ -1366,6 +1368,93 @@ fn cmd_stats(paths: &LibrarianPaths, days: u32, json: bool) -> Result<ExitCode> 
         print_json(&report)?;
     } else {
         output::print_stats(&report);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_papercut(paths: &LibrarianPaths, action: PapercutAction) -> Result<ExitCode> {
+    let now = Utc::now();
+    match action {
+        PapercutAction::Add {
+            title,
+            kind,
+            target,
+            owner,
+            tried,
+            expected,
+            happened,
+            workaround,
+            suggested_fix,
+            json,
+        } => {
+            let repo = std::env::current_dir()
+                .ok()
+                .and_then(|dir| git::run_in(&dir, &["remote", "get-url", "origin"]).ok())
+                .and_then(|url| usage::normalize_remote(&url));
+            let new = papercut::NewPapercut {
+                title,
+                kind,
+                target,
+                owner,
+                repo,
+                tried,
+                expected,
+                happened,
+                workaround,
+                suggested_fix,
+            };
+            print_logged(&papercut::add(paths, &new, now)?, json)?;
+        }
+        PapercutAction::Seen { id, note, json } => {
+            print_logged(&papercut::seen(paths, &id, note.as_deref(), now)?, json)?;
+        }
+        PapercutAction::List { all, json } => {
+            let mut found = papercut::load(paths)?;
+            let closed = found.items.iter().filter(|p| !p.open).count();
+            if !all {
+                found.items.retain(|p| p.open);
+            }
+            if json {
+                print_json(&found)?;
+            } else {
+                output::print_papercuts(&found, if all { 0 } else { closed });
+            }
+        }
+        PapercutAction::Close { id, outcome, link, why, json } => {
+            let closed = papercut::close(paths, &id, outcome, link.as_deref(), why.as_deref(), now)?;
+            if json {
+                print_json(&closed)?;
+            } else {
+                println!("{} {} closed as {}", "ok".green().bold(), closed.id, outcome.as_str());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_logged(logged: &papercut::Logged, json: bool) -> Result<()> {
+    if json {
+        print_json(logged)?;
+    } else {
+        output::print_logged(logged);
+    }
+    if usage_state::is_remote() {
+        eprintln!(
+            "{} this cloud container is thrown away after the session, and {} with it: file it in the issue tracker too",
+            "warn:".yellow().bold(),
+            logged.papercut.file.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_report(paths: &LibrarianPaths, since: &str, unused_days: u32, json: bool) -> Result<ExitCode> {
+    let since = status::parse_duration(since)?;
+    let report = report::build(paths, &load_lock(paths)?, since, unused_days, Utc::now())?;
+    if json {
+        print_json(&report)?;
+    } else {
+        print!("{}", report.markdown());
     }
     Ok(ExitCode::SUCCESS)
 }

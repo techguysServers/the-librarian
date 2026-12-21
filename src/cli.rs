@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::config::{ArtifactKind, Target};
+use crate::papercut::Outcome;
 use crate::usage::ShowBy;
 
 #[derive(Debug, Parser)]
@@ -290,6 +291,27 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Corrections, and what each one became: log a problem an agent or tool caused, then close
+    /// it as a check, a rule or a drop. One markdown file each in ~/papercuts
+    Papercut {
+        #[command(subcommand)]
+        action: PapercutAction,
+    },
+
+    /// A markdown summary to post in an issue or a project update: papercuts logged, open and what
+    /// the closed ones became, and skills this machine has not used. Changes nothing, no network
+    Report {
+        /// Window for papercuts (e.g. `7d`, `24h`)
+        #[arg(long, value_name = "DURATION", default_value = "7d")]
+        since: String,
+        /// List skills with no use in this many days
+        #[arg(long, value_name = "DAYS", default_value_t = 60)]
+        unused_days: u32,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print the rules a CLI should get, for CLIs with no global rules file (Cursor: paste into
     /// Settings > Rules > User Rules)
     Rules {
@@ -436,6 +458,84 @@ pub enum UsageAction {
         /// Group rows by day (local time), repo, environment (entrypoint), model or session
         #[arg(long, value_enum, default_value = "day")]
         by: ShowBy,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PapercutAction {
+    /// Log a problem. When the same title is already on file, count one more sighting instead
+    /// (and open it again if it was closed). Home paths become `~` and credentials in URLs are
+    /// removed; leave any other secret out yourself
+    Add {
+        /// One line: what is broken
+        title: String,
+        /// skill, tool, doc, repo or environment
+        #[arg(long)]
+        kind: Option<String>,
+        /// The skill, tool or repo at fault
+        #[arg(long)]
+        target: Option<String>,
+        /// Who can fix it: `owner/repo`, `third-party:<tool>`, `local-setup` or `personal`
+        #[arg(long)]
+        owner: Option<String>,
+        /// The step and the exact command
+        #[arg(long)]
+        tried: Option<String>,
+        /// What should have happened, and why
+        #[arg(long)]
+        expected: Option<String>,
+        /// The exact error or output, only the lines that matter
+        #[arg(long)]
+        happened: Option<String>,
+        /// What got you past it
+        #[arg(long)]
+        workaround: Option<String>,
+        /// What the owner should change
+        #[arg(long)]
+        suggested_fix: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Open papercuts, most often seen first
+    List {
+        /// Closed ones too
+        #[arg(long)]
+        all: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Count one more sighting. A closed papercut is opened again
+    Seen {
+        /// Id shown by `papercut list`, or the file name
+        id: String,
+        /// What differed this time
+        #[arg(long)]
+        note: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Close a papercut by saying what it became. Prefer a check, then a rule, then a drop
+    Close {
+        /// Id shown by `papercut list`, or the file name
+        id: String,
+        /// What it became
+        #[arg(long = "as", value_enum, value_name = "OUTCOME")]
+        outcome: Outcome,
+        /// PR, commit or file with the check or rule (required for `check`)
+        #[arg(long)]
+        link: Option<String>,
+        /// Why it cannot be a check (`rule`), or is not worth one (`drop`). Required for both
+        #[arg(long)]
+        why: Option<String>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
