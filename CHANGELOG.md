@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/techguysServers/the-librarian/compare/v1.11.0...v1.12.0) (2026-12-21)
+
+
+### Features
+
+* librarian cloud setup runs each repo's scripts/cloud-setup.sh, and installs the prebuilt release ([#29](https://github.com/techguysServers/the-librarian/issues/29)) ([3b83f64](https://github.com/techguysServers/the-librarian/commit/3b83f645fe93601a97c9f2e180315169dcefcb18))
+
 ## [1.11.0](https://github.com/techguysServers/the-librarian/compare/v1.10.0...v1.11.0) (2026-12-21)
 
 
