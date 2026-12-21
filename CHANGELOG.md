@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.10.0](https://github.com/techguysServers/the-librarian/compare/v1.9.0...v1.10.0) (2026-12-21)
+
+
+### Features
+
+* librarian papercut and librarian report, so corrections become checks ([#25](https://github.com/techguysServers/the-librarian/issues/25)) ([7f2b251](https://github.com/techguysServers/the-librarian/commit/7f2b251b65d4063b90f535699c2e0ec095efdde4))
+
+
+### Bug Fixes
+
+* trust the certificates in SSL_CERT_FILE, so cloud sessions can update ([#27](https://github.com/techguysServers/the-librarian/issues/27)) ([a373103](https://github.com/techguysServers/the-librarian/commit/a373103b8057f1723e6676a9f753274d96892112))
+
 ## [1.9.0](https://github.com/techguysServers/the-librarian/compare/v1.8.0...v1.9.0) (2026-12-17)
 
 
