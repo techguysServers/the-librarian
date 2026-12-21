@@ -239,9 +239,16 @@ fn system_host_name() -> String {
     if first.is_empty() { "unknown".to_string() } else { first }
 }
 
+/// What this librarian sends. Raised when a push gains something Milestone should also get for
+/// sessions it already accepted: 1 added the skills used.
+pub const FORMAT: u32 = 1;
+
 /// `usage-state.json`: what was pushed and accepted, per session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageState {
+    /// The [`FORMAT`] of the last full push that went through.
+    #[serde(default)]
+    pub format: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scan: Option<DateTime<Utc>>,
     /// Last push Milestone accepted.

@@ -373,8 +373,8 @@ pub enum Commands {
     },
 
     /// Report Claude Code token usage to Milestone: connect this machine, push, check, or show
-    /// local totals. Sends counts and session metadata only (never prompts, replies, file paths
-    /// or tool data). Reporting is on exactly when a usage token is found
+    /// local totals. Sends counts, the names of the skills and commands used, and session
+    /// metadata only (never prompts, replies, file paths or tool data). Reporting is on exactly when a usage token is found
     Usage {
         #[command(subcommand)]
         action: UsageAction,
@@ -610,7 +610,8 @@ pub enum CloudAction {
     /// LIBRARIAN_NO_UPDATE_CHECK is set), gives the token in --token-env to the config repo and
     /// each https://github.com source (a git credential helper per exact repo), clones the
     /// config (or, when it is already there, pulls it as `librarian pull` does), runs `librarian
-    /// update` (team sources at their latest commit), then prints `librarian status --warn`.
+    /// update` (team sources at their latest commit), reports how it went to Milestone when there
+    /// is a usage token, then prints `librarian status --warn`.
     /// Always exits 0 and prints `librarian: skills synced` plus a line telling the agent to run
     /// `librarian pull` for skills saved or published later, or
     /// `librarian: setup failed (...)`. Repos whose scripts/cloud-setup.sh or lockfiles changed

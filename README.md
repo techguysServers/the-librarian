@@ -278,12 +278,14 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
    also moves team sources to their latest commit), followed by any `librarian status --warn`
    line. On a failure it prints `librarian: setup failed (<reason>), see <data
    folder>/cloud-session.log`. It always exits 0;
-4. runs the `scripts/cloud-setup.sh` of each repo that changed, in the background (above).
+4. with a usage token, reports how it went to Milestone ([Usage reporting](#usage-reporting-milestone)),
+   so a broken environment shows without opening a session in it.
+5. runs the `scripts/cloud-setup.sh` of each repo that changed, in the background (above).
 
 With limited network access, keep **Allow package managers** checked (crates.io) and add
 `app.groupmilestones.com` for usage reporting.
 
-To report token usage from cloud sessions too, get a key in Milestone (your team's Settings,
+To report token usage and session health from cloud sessions too, get a key in Milestone (your team's Settings,
 Connected machines, **Connect a cloud environment**) and add it as `LIBRARIAN_USAGE_TOKEN` to the
 environment variables. `cloud setup` already added the Stop hook; it does nothing in a session
 without the token (see [Usage reporting](#usage-reporting-milestone)). Sessions report as host
@@ -309,7 +311,7 @@ token is missing.
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
 | `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook, then run each repo's `scripts/cloud-setup.sh`. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
-| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config, install the latest team skills (`update`), print one line. Always exits 0 |
+| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config, install the latest team skills (`update`), report the session's health when there is a usage token, print one line. Always exits 0 |
 | `librarian cloud repos [--json]` | Run `scripts/cloud-setup.sh` in the current repo, or in each repo directly in the current folder, at the same time. Skips a repo whose script and lockfiles have not changed since it last succeeded. Exits 1 when one fails |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
@@ -394,10 +396,16 @@ ways:
 (`https://app.groupmilestones.com`), so a team sees usage per person, environment (Claude Code
 CLI, T3 Code, Claude Desktop, Claude Code cloud) and repo. It reads the Claude Code transcripts
 in `~/.claude/projects` and sends, per session and UTC hour, the request count and token counts
-per model (main session and subagents apart), the number of prompts typed, and the session's
-repo (`owner/name` from `git remote get-url origin`), folder name, branch, Claude Code version
-and entrypoint. **Never sent:** prompts, replies, file paths (only the last folder name), tool
-inputs or outputs. Subagents count toward their parent session.
+per model (main session and subagents apart), the number of prompts typed, the skills and commands
+used with their counts, and the session's repo (`owner/name` from `git remote get-url origin`),
+folder name, branch, Claude Code version and entrypoint. **Never sent:** prompts, replies, file
+paths (only the last folder name), tool inputs or outputs, or what you type after a command. Names
+of your personal skills and commands are sent like the others. Subagents count toward their parent
+session.
+
+In Claude Code cloud, `librarian cloud session` also reports how each session started: librarian's
+version, whether the update and the sync worked (with the error, credentials removed), whether the
+GitHub token is set (never its value) and the session's repos.
 
 Reporting is on exactly when this machine has a usage token, and off after `disconnect`.
 
@@ -411,7 +419,7 @@ librarian usage status           # is it working?
 |---|---|
 | `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you on macOS and Linux), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days |
 | `librarian usage disconnect [--json]` | Deletes the token and machine files and removes only the `librarian usage hook` Stop hook |
-| `librarian usage push [--since 7d] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since Milestone last accepted them (full running totals, so sending twice changes nothing). `--dry-run` prints the payload and sends nothing (no token needed). Exits 1 when sending fails; failed sessions go again next time |
+| `librarian usage push [--since 7d] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since Milestone last accepted them (full running totals, so sending twice changes nothing). `--dry-run` prints the payload and sends nothing (no token needed). Exits 1 when sending fails; failed sessions go again next time. The first push after updating to 1.11 sends the last 30 days again, with their skills |
 | `librarian usage hook` | The Stop hook (installed as `librarian usage hook \|\| true`, so an older or broken `librarian` can never keep Claude from stopping): starts `usage push --since 7d` in the background and returns at once. Prints nothing and always exits 0 (bad input, no token, server down) |
 | `librarian usage status [--check] [--json]` | Health checks (contacts Milestone): `usage.endpoint` (reachable, and where the URL came from), `usage.token` (missing, rejected, expires within 14 days), `usage.identity` (user, team, token name and scope), `usage.version` (Milestone answered 426: update librarian), `usage.hook` (token but no Stop hook), `usage.backlog` (sessions changed over an hour ago and not accepted, with the last error), `usage.repos` (repos no Milestone project lists), `usage.environment` (host name, latest entrypoint, cloud or not). `--check` exits 1 on a failure |
 | `librarian usage show [--since 7d] [--by day\|repo\|env\|model\|session] [--json]` | Local totals of the hours inside `--since` from the transcripts: sessions, requests, input, output, cache write, cache read, total tokens and turns. No network, no token |
@@ -432,6 +440,9 @@ from `connect`, else `cloud` in Claude Code cloud (`CLAUDE_CODE_REMOTE=true`), e
 [usage]
 exclude = ["someone/side-project", "eufekt/*"]   # owner/name globs
 ```
+
+This covers cloud session health too, except when the config could not be cloned: there is no
+`exclude` to read then, so that report names the session's repos.
 
 **Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Get a key
 in Milestone (your team's Settings, Connected machines, **Connect a cloud environment**), set it as

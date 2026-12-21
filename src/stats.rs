@@ -477,6 +477,31 @@ pub fn build_stats(paths: &LibrarianPaths, lock: &Lockfile, days: u32) -> Result
     })
 }
 
+/// The skill and command names Claude Code can use here, without their plugin prefix. They tell a
+/// typed `/name` apart from a built-in like `/clear`.
+#[derive(Debug, Clone, Default)]
+pub struct KnownNames {
+    pub skills: BTreeSet<String>,
+    pub commands: BTreeSet<String>,
+}
+
+impl KnownNames {
+    pub fn load(paths: &LibrarianPaths) -> Self {
+        let lock = Lockfile::load_or_default(&paths.lock_file()).unwrap_or_default();
+        let plugins = ClaudePluginIndex::scan(&paths.claude_installed_plugins_file());
+        let commands = known_command_names(paths, &lock, &plugins);
+        let skills = visible_skills(paths, &plugins)
+            .remove(&Target::Claude)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, info, _)| info.name)
+            // A CLI that takes commands as skills has them in its skills folder too.
+            .filter(|n| !commands.contains(n))
+            .collect();
+        Self { skills, commands }
+    }
+}
+
 /// Commands that come from a source or a Claude plugin (built-ins like /clear are excluded).
 fn known_command_names(paths: &LibrarianPaths, lock: &Lockfile, plugins: &ClaudePluginIndex) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = lock

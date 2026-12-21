@@ -2,7 +2,7 @@
 name: librarian
 description: Create, copy, test and save the user's own AI skills, slash commands and rules, and inspect what is installed across Claude Code, Cursor, Codex and Gemini CLI, with the `librarian` CLI. Use when the user wants to make or change a skill, command or rule, copy a team skill to customize it, save or back up their skills, asks which skills they have, why one is not loading, what changed upstream, what skills cost in context, or wants a mistake or correction to stay fixed (papercuts).
 metadata:
-  version: 1.10.0 # x-release-please-version
+  version: 1.11.0 # x-release-please-version
 ---
 
 # The Librarian
@@ -53,6 +53,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
 | Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
 | How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
+| Which skills does the whole team use? | Milestone's AI usage page (needs usage reporting); `librarian stats` covers this machine only |
 | Is usage reporting to Milestone working? | `librarian usage status` |
 | Is librarian up to date? | `librarian self-update --check` |
 | Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>`; a repo's own packages go in its `scripts/cloud-setup.sh`, which that command runs (`librarian cloud repos` runs it again); the user adds `LIBRARIAN_GITHUB_TOKEN` |
