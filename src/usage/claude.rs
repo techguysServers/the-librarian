@@ -5,13 +5,14 @@
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
+use super::active::{self, Event};
 use super::{Agent, Aggregator, Tokens};
 use crate::paths::LibrarianPaths;
 
@@ -82,6 +83,7 @@ struct Line {
 struct Message {
     id: Option<String>,
     model: Option<String>,
+    stop_reason: Option<String>,
     usage: Option<UsageJson>,
     content: Option<Content>,
 }
@@ -216,6 +218,40 @@ fn skill_uses(line: &Line, n: usize) -> Vec<(String, String, bool)> {
     out
 }
 
+/// Tools that wait for the person: the time until their result is not the agent's.
+const ASKS_THE_PERSON: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+
+/// What a user or assistant line says about whether the agent is working.
+fn event(line: &Line, at: DateTime<Utc>) -> Event {
+    let message = line.message.as_ref();
+    let content = message.and_then(|m| m.content.as_ref());
+    let parts: &[Part] = match content {
+        Some(Content::Parts(parts)) => parts,
+        _ => &[],
+    };
+    let has = |kind: &str| parts.iter().any(|p| p.kind.as_deref() == Some(kind));
+    if line.kind.as_deref() == Some("assistant") {
+        let asks = parts.iter().any(|p| p.name.as_deref().is_some_and(|n| ASKS_THE_PERSON.contains(&n)));
+        let working = match message.and_then(|m| m.stop_reason.as_deref()) {
+            Some(reason) => matches!(reason, "tool_use" | "pause_turn"),
+            None => has("tool_use"),
+        };
+        return Event { at, agent: true, working: working && !asks, request: line.request_id.clone() };
+    }
+    let starts = |prefix: &str| match content {
+        Some(Content::Text(s)) => s.trim_start().starts_with(prefix),
+        _ => parts.iter().any(|p| p.text.as_deref().is_some_and(|t| t.trim_start().starts_with(prefix))),
+    };
+    let interrupted = starts("[Request interrupted");
+    Event {
+        at,
+        agent: has("tool_result") || interrupted,
+        // The output of a local command such as `/model` starts no work.
+        working: !interrupted && !starts("<local-command-"),
+        request: None,
+    }
+}
+
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
 }
@@ -225,6 +261,7 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 pub fn read_file(file: &TranscriptFile, agg: &mut Aggregator, only: Option<&BTreeSet<String>>) {
     let Ok(f) = fs::File::open(&file.path) else { return };
     let reader = BufReader::new(f);
+    let mut events: BTreeMap<String, Vec<Event>> = BTreeMap::new();
     for (n, raw) in reader.lines().enumerate() {
         let Ok(raw) = raw else { break };
         // Cheap filter before parsing: only user and assistant lines matter.
@@ -242,6 +279,10 @@ pub fn read_file(file: &TranscriptFile, agg: &mut Aggregator, only: Option<&BTre
         }
         let Some(at) = line.timestamp.as_deref().and_then(parse_time) else { continue };
         let agent = if file.subagent || line.is_sidechain == Some(true) { Agent::Subagent } else { Agent::Main };
+        // A subagent's lines inside the main file (older Claude Code) would mix two clocks.
+        if file.subagent || agent == Agent::Main {
+            events.entry(session.clone()).or_default().push(event(&line, at));
+        }
         let acc = agg.session(&session);
         acc.seen(at, agent);
         acc.fields(
@@ -275,6 +316,9 @@ pub fn read_file(file: &TranscriptFile, agg: &mut Aggregator, only: Option<&BTre
             .unwrap_or_else(|| format!("{}#{n}", file.path.display()));
         acc.request(key, at, model, agent, tokens);
     }
+    for (session, events) in events {
+        agg.session(&session).worked(active::spans(events));
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +337,23 @@ mod tests {
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}}"#)));
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":"<task-notification>x"}}"#)));
         assert!(!is_turn(&parse(r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#)));
+    }
+
+    #[test]
+    fn lines_say_whether_the_agent_is_working() {
+        let ev = |s: &str| {
+            let e = event(&serde_json::from_str::<Line>(s).unwrap(), Utc::now());
+            (e.agent, e.working)
+        };
+        assert_eq!(ev(r#"{"type":"user","message":{"content":"hello"}}"#), (false, true));
+        assert_eq!(ev(r#"{"type":"user","message":{"content":"<task-notification>x"}}"#), (false, true));
+        assert_eq!(ev(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}"#), (true, true));
+        assert_eq!(ev(r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#), (true, false));
+        assert_eq!(ev(r#"{"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}}"#), (false, false));
+        assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"thinking"}]}}"#), (true, true));
+        assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"x"}]}}"#), (true, false));
+        assert_eq!(ev(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#), (true, true));
+        assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion"}]}}"#), (true, false));
     }
 
     #[test]

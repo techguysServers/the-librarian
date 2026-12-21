@@ -16,7 +16,8 @@ are built on it later. Codex comes later as a second reader.
 Two things were added in librarian 1.11, without a new protocol version: the **skills and commands
 used** per session (which ones earn their place across a team, not only on one machine), and
 **session health** (how each Claude Code cloud session started, so a broken environment shows
-without opening a session in it).
+without opening a session in it). The release after it adds **active time**: how long the agents were
+working, on a machine or in the cloud.
 
 Never sent: prompts, replies, file paths, tool inputs or outputs. Skill and command names are sent,
 personal ones included; what was typed after a command is not.
@@ -27,7 +28,7 @@ personal ones included; what was typed after a command is not.
 |---|---|
 | Who | Every developer who connects their librarian, from all their environments. Team admins see everyone's usage, members their own. |
 | Source | Claude Code transcripts, read by a Stop hook. T3 Code runs user hooks (checked). Subagents count toward their parent session. |
-| Granularity | One bucket per session × UTC hour × model × agent (`main` / `subagent`), plus per session × UTC hour activity (turns, first and last time). Milestone groups hours into days and weeks in the team's time zone. |
+| Granularity | One bucket per session × UTC hour × model × agent (`main` / `subagent`), plus per session × UTC hour activity (turns, active time, first and last time). Milestone groups hours into days and weeks in the team's time zone. |
 | Projects | Matched by repository (`projects.github_repos`), when read. No Linear matching. Branch is recorded as is. |
 | Privacy | Everything is sent by default; sessions with no project show as "unassigned". `[usage] exclude` keeps repos out, applied on the machine. |
 | Repo | the-librarian stays public. Milestone is built in: `https://app.groupmilestones.com`, overridable for development. |
@@ -121,7 +122,7 @@ Request:
         }
       ],
       "activity": [
-        { "hour": "2026-12-09T21:00:00Z", "turns": 6, "first_at": "2026-12-09T21:00:01Z", "last_at": "2026-12-09T21:40:03Z" }
+        { "hour": "2026-12-09T21:00:00Z", "turns": 6, "active_seconds": 1490, "first_at": "2026-12-09T21:00:01Z", "last_at": "2026-12-09T21:40:03Z" }
       ],
       "skills": [
         { "hour": "2026-12-09T21:00:00Z", "kind": "skill", "name": "engineering:ui", "uses": 2, "last_at": "2026-12-09T21:31:10Z" }
@@ -140,6 +141,7 @@ Field rules:
 - Counts: non-negative integers. `first_at` ≤ `last_at`, both within `hour`.
 - `turns`: user prompts typed in the main session that hour (not tool results, not meta lines,
   not subagent lines).
+- `active_seconds` (optional, 0–3600): seconds the agent was working that hour, see Active time.
 - `usage` and `activity` may be empty arrays.
 - `skills` (optional, librarian 1.11): uses per hour × `kind` (`skill` or `command`) × `name` (1–200
   chars, as Claude Code names it, plugin prefix included). `uses` ≥ 1, `last_at` within `hour`, no
@@ -155,6 +157,7 @@ Server behavior:
   nothing; an older total arriving late never replaces a newer one.
 - `skills` rows follow the same rule, by (session, hour, kind, name). A session sent without the
   field leaves its stored rows alone.
+- An activity row sent without `active_seconds` (an older librarian) keeps the stored value.
 - The whole request is one transaction.
 
 200:
@@ -296,6 +299,26 @@ environment's settings, then run `librarian claude-settings --apply` from the se
   for sessions it already accepted. The first full push (`--since` 7 days or more, no `--session`)
   after such a release reads the last 30 days again; it is repeated until it goes through.
 
+### Active time
+
+How long the agent was working in a session: from a prompt to its last reply, model and tool calls
+included, never the wait for the next prompt. Read from the timestamps of the transcripts:
+
+- The gap between two lines counts when the agent had work left after the first one: a prompt to
+  answer, a tool running, or a reply still being written (lines with the same `requestId`). After a
+  reply that ends the turn, an interruption or a local command's output, nothing counts until the
+  next prompt.
+- Waiting for the person is not work: the time until the answer to `AskUserQuestion` or
+  `ExitPlanMode` is left out.
+- A gap over 10 minutes counts as 10 when the agent carries on after it, and as 0 when a new prompt
+  follows. A tool call waiting for a permission, or a laptop put to sleep, looks like a tool that
+  runs, so a single command longer than 10 minutes is undercounted.
+- Subagents working beside the main agent count once: this is the time a session was busy, not the
+  sum of its agents. Two sessions at the same time count twice.
+- Split per UTC hour, in whole seconds. `usage show` rounds to the minute.
+
+`remote` says whether that time was in Claude Code cloud.
+
 ### Session health
 
 `librarian cloud session` sends its report after the sync, before it prints its lines: only with a
@@ -337,6 +360,7 @@ Claude Code is in use (`~/.claude` exists), and runs no other usage check.
 
 - `src/usage/mod.rs`: aggregation into sessions and buckets, repo lookup, exclude, payload, hashing
 - `src/usage/claude.rs`: Claude transcript reader
+- `src/usage/active.rs`: active time from the transcripts' timestamps
 - `src/usage/health.rs`: session health report
 - `src/usage/milestone.rs`: HTTP client (`/me`, push, health, device code); the only file that knows URLs
 - `src/usage/state.rs`: `usage-state.json`, token and machine files
@@ -368,7 +392,8 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 - `agent_usage`: agent_session_id (cascade), team_id, user_id, hour, model, agent (`main`/`subagent`),
   requests, input_tokens, output_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
   cache_read_tokens (bigint), web_searches, first_at, last_at; unique (agent_session_id, hour, model, agent).
-- `agent_activity`: agent_session_id (cascade), team_id, user_id, hour, turns, first_at, last_at;
+- `agent_activity`: agent_session_id (cascade), team_id, user_id, hour, turns, active_seconds (null when never
+  reported), first_at, last_at;
   unique (agent_session_id, hour).
 - `agent_skill_uses`: agent_session_id (cascade), team_id, user_id, hour, kind, name, uses, last_at;
   unique (agent_session_id, hour, kind, name).
@@ -387,7 +412,7 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 
 - **AI usage** (`/[orgSlug]/[teamSlug]/ai-usage`): a table of rows per day (team time zone), person,
   project (or the repo, or "unassigned"), environment, model, with requests, the token kinds, total
-  tokens and turns. Filters: period, person (admins), project, environment. CSV export of the
+  tokens, turns, active time and cost at API prices. Filters: period, person (admins), project, environment. CSV export of the
   filtered rows. Members see only themselves.
 - **Skills used** (on the AI usage page): uses, sessions, people and last use per skill or command.
 - **Cloud session health** (settings): the latest report per person and set of repos, those with a
@@ -400,7 +425,7 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 ## Tests
 
 Librarian: dedup by `requestId`; subagent lines counted under the parent, as `subagent`; hour
-buckets; turns; repo normalization (HTTPS, SSH, `.git`, none, missing `cwd`); exclude; only changed
+buckets; turns; active time (idle, long silence, overlap, hour split); repo normalization (HTTPS, SSH, `.git`, none, missing `cwd`); exclude; only changed
 sessions sent; a failed push is retried next time; `--dry-run` sends nothing; `hook` exits 0 on bad
 stdin, no token, unreachable server; `connect` via `--token-stdin` and a fake device-code flow; token
 file 0600; env beats file; endpoint precedence; `claude-settings` adds the Stop hook only with a token
@@ -418,5 +443,5 @@ cloud setup script sees `LIBRARIAN_USAGE_TOKEN` (else the Stop hook is added alw
 
 ## Later
 
-Approval through the Milestone MCP connector (`approve_librarian_connection`); `get_ai_usage` MCP
-tool; cost from a price table; charts and per-project cards; Codex reader.
+Approval through the Milestone MCP connector (`approve_librarian_connection`); per-project cards;
+Codex reader.

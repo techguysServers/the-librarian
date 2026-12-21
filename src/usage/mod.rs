@@ -4,6 +4,7 @@
 //! metadata is sent: never prompts, replies, file paths (only the last folder name), tool inputs
 //! or outputs. `health.rs` reports how a cloud session started.
 
+pub mod active;
 pub mod claude;
 pub mod health;
 pub mod milestone;
@@ -135,6 +136,8 @@ pub struct SessionAcc {
     /// One use per tool call or typed command.
     skills: HashMap<String, SkillEvent>,
     activity: BTreeMap<DateTime<Utc>, Activity>,
+    /// When the agent was working, over the main transcript and the subagents'.
+    worked: Vec<active::Span>,
     first_at: Option<DateTime<Utc>>,
     last_at: Option<DateTime<Utc>>,
     /// Metadata from the main session's lines, and from any line (used when there is no main
@@ -174,6 +177,10 @@ impl SessionAcc {
         if let Some(a) = self.activity.get_mut(&hour_of(at)) {
             a.turns += 1;
         }
+    }
+
+    pub(crate) fn worked(&mut self, spans: Vec<active::Span>) {
+        self.worked.extend(spans);
     }
 
     pub(crate) fn request(&mut self, key: String, at: DateTime<Utc>, model: &str, agent: Agent, tokens: Tokens) {
@@ -225,10 +232,17 @@ impl Aggregator {
                     b.first_at = b.first_at.min(r.at);
                     b.last_at = b.last_at.max(r.at);
                 }
+                let active = active::seconds_per_hour(acc.worked);
                 let activity = acc
                     .activity
                     .iter()
-                    .map(|(hour, a)| ActivityRow { hour: *hour, turns: a.turns, first_at: a.first, last_at: a.last })
+                    .map(|(hour, a)| ActivityRow {
+                        hour: *hour,
+                        turns: a.turns,
+                        active_seconds: active.get(hour).copied().unwrap_or(0),
+                        first_at: a.first,
+                        last_at: a.last,
+                    })
                     .collect();
                 let mut skills: Vec<SkillUse> = acc
                     .skills
@@ -273,6 +287,8 @@ pub struct ActivityRow {
     #[serde(serialize_with = "ser_iso")]
     pub hour: DateTime<Utc>,
     pub turns: u64,
+    /// Seconds the agent was working in this hour, at most 3600.
+    pub active_seconds: u64,
     #[serde(serialize_with = "ser_iso")]
     pub first_at: DateTime<Utc>,
     #[serde(serialize_with = "ser_iso")]
@@ -977,6 +993,9 @@ pub struct ShowRow {
     /// Turns are per session hour, not per model: None with `--by model`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turns: Option<u64>,
+    /// Seconds the agents were working, like turns not per model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -999,7 +1018,8 @@ pub fn show(paths: &LibrarianPaths, config: &UsageConfig, since: Duration, by: S
     let mut repos = RepoResolver::default();
     let mut rows: BTreeMap<String, (ShowRow, BTreeSet<String>)> = BTreeMap::new();
     let mut all: BTreeSet<String> = BTreeSet::new();
-    let mut total = ShowRow { key: "total".into(), turns: (by != ShowBy::Model).then_some(0), ..Default::default() };
+    let per_hour = (by != ShowBy::Model).then_some(0);
+    let mut total = ShowRow { key: "total".into(), turns: per_hour, active_seconds: per_hour, ..Default::default() };
     let mut excluded = 0;
     for d in &sessions {
         let need_repo = by == ShowBy::Repo || !config.exclude.is_empty();
@@ -1036,8 +1056,10 @@ pub fn show(paths: &LibrarianPaths, config: &UsageConfig, since: Duration, by: S
         for a in d.activity.iter().filter(|a| a.hour >= hour_cutoff) {
             let (row, ids) = rows.entry(key_for(&a.hour, None)).or_default();
             *row.turns.get_or_insert(0) += a.turns;
+            *row.active_seconds.get_or_insert(0) += a.active_seconds;
             ids.insert(d.id.clone());
             *total.turns.get_or_insert(0) += a.turns;
+            *total.active_seconds.get_or_insert(0) += a.active_seconds;
             all.insert(d.id.clone());
         }
     }
@@ -1049,6 +1071,7 @@ pub fn show(paths: &LibrarianPaths, config: &UsageConfig, since: Duration, by: S
             row.total = row.tokens.total();
             if by != ShowBy::Model {
                 row.turns.get_or_insert(0);
+                row.active_seconds.get_or_insert(0);
             }
             row
         })

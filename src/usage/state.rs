@@ -240,8 +240,8 @@ fn system_host_name() -> String {
 }
 
 /// What this librarian sends. Raised when a push gains something Milestone should also get for
-/// sessions it already accepted: 1 added the skills used.
-pub const FORMAT: u32 = 1;
+/// sessions it already accepted: 1 added the skills used, 2 the active time.
+pub const FORMAT: u32 = 2;
 
 /// `usage-state.json`: what was pushed and accepted, per session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
