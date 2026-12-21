@@ -19,6 +19,8 @@ pub struct Event {
     pub agent: bool,
     /// The agent has work left after this line: a prompt to answer, a tool running.
     pub working: bool,
+    /// A tool's result: the agent reads it at once, so if a prompt comes next the turn was over.
+    pub result: bool,
     /// The API request of an assistant line: one reply is written as several lines.
     pub request: Option<String>,
 }
@@ -35,6 +37,10 @@ pub fn spans(mut events: Vec<Event>) -> Vec<Span> {
             let same_reply = a.request.is_some() && a.request == b.request;
             // Two prompts in a row with nothing from the agent between them show no work.
             if !(a.working || same_reply) || !(a.agent || b.agent) {
+                return None;
+            }
+            // The turn ended on this result: what follows is the wait for the prompt.
+            if a.result && !b.agent {
                 return None;
             }
             if b.at - a.at <= MAX_SILENCE {
@@ -73,13 +79,16 @@ mod tests {
         DateTime::parse_from_rfc3339(&format!("2026-12-01T{s}Z")).unwrap().with_timezone(&Utc)
     }
     fn prompt(t: &str) -> Event {
-        Event { at: at(t), agent: false, working: true, request: None }
+        Event { at: at(t), agent: false, working: true, result: false, request: None }
     }
     fn tool(t: &str) -> Event {
-        Event { at: at(t), agent: true, working: true, request: None }
+        Event { at: at(t), agent: true, working: true, result: false, request: None }
     }
     fn done(t: &str) -> Event {
-        Event { at: at(t), agent: true, working: false, request: None }
+        Event { at: at(t), agent: true, working: false, result: false, request: None }
+    }
+    fn result(t: &str) -> Event {
+        Event { result: true, ..tool(t) }
     }
     fn total(events: Vec<Event>) -> u64 {
         seconds_per_hour(spans(events)).values().sum()
@@ -89,6 +98,15 @@ mod tests {
     fn a_turn_counts_and_the_wait_for_the_next_prompt_does_not() {
         let turns = vec![prompt("10:00:00"), tool("10:00:10"), tool("10:02:00"), done("10:02:30"), prompt("10:07:30"), done("10:07:40")];
         assert_eq!(total(turns), 150 + 10);
+    }
+
+    #[test]
+    fn the_wait_after_a_turn_that_ends_on_a_tool_result_does_not_count() {
+        let turns = |last| vec![prompt("10:00:00"), tool("10:00:10"), last, prompt("10:07:00"), done("10:07:10")];
+        assert_eq!(total(turns(result("10:02:00"))), 120 + 10, "no end marker");
+        assert_eq!(total(turns(Event { working: false, ..result("10:02:00") })), 120 + 10, "end marker");
+        // The agent carries on after a result: still work.
+        assert_eq!(total(vec![prompt("10:00:00"), tool("10:00:10"), result("10:02:00"), done("10:07:00")]), 420);
     }
 
     #[test]

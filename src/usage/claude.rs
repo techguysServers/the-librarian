@@ -77,6 +77,28 @@ struct Line {
     #[serde(rename = "forkedFrom")]
     forked_from: Option<serde::de::IgnoredAny>,
     message: Option<Message>,
+    #[serde(rename = "mcpMeta", default, deserialize_with = "lenient")]
+    mcp_meta: Option<McpMeta>,
+}
+
+/// What an MCP tool's result says about itself: `_meta["claude/endTurn"]` ends the turn there,
+/// with no reply after it.
+#[derive(Deserialize)]
+struct McpMeta {
+    #[serde(rename = "_meta")]
+    meta: Option<ResultMeta>,
+}
+
+#[derive(Deserialize)]
+struct ResultMeta {
+    #[serde(rename = "claude/endTurn")]
+    end_turn: Option<serde_json::Value>,
+}
+
+/// A value of another shape reads as none: it must not cost the whole line.
+fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<McpMeta>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(McpMeta::deserialize(value).ok())
 }
 
 #[derive(Deserialize)]
@@ -236,18 +258,21 @@ fn event(line: &Line, at: DateTime<Utc>) -> Event {
             Some(reason) => matches!(reason, "tool_use" | "pause_turn"),
             None => has("tool_use"),
         };
-        return Event { at, agent: true, working: working && !asks, request: line.request_id.clone() };
+        return Event { at, agent: true, working: working && !asks, result: false, request: line.request_id.clone() };
     }
     let starts = |prefix: &str| match content {
         Some(Content::Text(s)) => s.trim_start().starts_with(prefix),
         _ => parts.iter().any(|p| p.text.as_deref().is_some_and(|t| t.trim_start().starts_with(prefix))),
     };
     let interrupted = starts("[Request interrupted");
+    let result = has("tool_result");
+    let ends_turn = line.mcp_meta.as_ref().and_then(|m| m.meta.as_ref()).is_some_and(|m| m.end_turn == Some(true.into()));
     Event {
         at,
-        agent: has("tool_result") || interrupted,
+        agent: result || interrupted,
         // The output of a local command such as `/model` starts no work.
-        working: !interrupted && !starts("<local-command-"),
+        working: !interrupted && !ends_turn && !starts("<local-command-"),
+        result,
         request: None,
     }
 }
@@ -348,6 +373,10 @@ mod tests {
         assert_eq!(ev(r#"{"type":"user","message":{"content":"hello"}}"#), (false, true));
         assert_eq!(ev(r#"{"type":"user","message":{"content":"<task-notification>x"}}"#), (false, true));
         assert_eq!(ev(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}"#), (true, true));
+        let ends = |meta: &str| format!(r#"{{"type":"user","mcpMeta":{meta},"message":{{"content":[{{"type":"tool_result","content":"x"}}]}}}}"#);
+        assert_eq!(ev(&ends(r#"{"_meta":{"claude/endTurn":true}}"#)), (true, false));
+        assert_eq!(ev(&ends(r#"{"_meta":{"claude/endTurn":false}}"#)), (true, true));
+        assert_eq!(ev(&ends(r#""another shape""#)), (true, true), "the line still counts");
         assert_eq!(ev(r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#), (true, false));
         assert_eq!(ev(r#"{"type":"user","message":{"content":"<local-command-stdout>x</local-command-stdout>"}}"#), (false, false));
         assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"thinking"}]}}"#), (true, true));

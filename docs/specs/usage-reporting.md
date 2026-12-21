@@ -295,9 +295,10 @@ environment's settings, then run `librarian claude-settings --apply` from the se
   `state.json`.
 - Skills: one use per Skill tool call, and per typed `<command-name>` line. A typed name that is
   neither a skill nor a command known here is a built-in (`/clear`) and is left out.
-- `usage-state.json` has a `format`, raised when a push gains something Milestone should also get
-  for sessions it already accepted. The first full push (`--since` 7 days or more, no `--session`)
-  after such a release reads the last 30 days again; it is repeated until it goes through.
+- `usage-state.json` has a `format`, raised when a push gains or corrects something Milestone
+  should also get for sessions it already accepted. The first full push (`--since` 7 days or more,
+  no `--session`) after such a release reads the last 30 days again; it is repeated until it goes
+  through.
 
 ### Active time
 
@@ -308,6 +309,9 @@ included, never the wait for the next prompt. Read from the timestamps of the tr
   answer, a tool running, or a reply still being written (lines with the same `requestId`). After a
   reply that ends the turn, an interruption or a local command's output, nothing counts until the
   next prompt.
+- A turn can also end on a tool's result, with no reply after it. Claude Code marks some of those
+  results (`mcpMeta._meta["claude/endTurn"]`). Marked or not, the gap between a tool's result and a
+  prompt never counts.
 - Waiting for the person is not work: the time until the answer to `AskUserQuestion` or
   `ExitPlanMode` is left out.
 - A gap over 10 minutes counts as 10 when the agent carries on after it, and as 0 when a new prompt
