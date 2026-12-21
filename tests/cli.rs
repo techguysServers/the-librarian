@@ -1031,6 +1031,8 @@ fn usage_dry_run_builds_the_payload_without_a_token_or_network() {
     assert!(main1["first_at"].as_str().unwrap() >= fx.hour1.as_str());
     let turns: Vec<(String, u64)> = s["activity"].as_array().unwrap().iter().map(|a| (a["hour"].as_str().unwrap().to_string(), a["turns"].as_u64().unwrap())).collect();
     assert_eq!(turns, vec![(fx.hour0.clone(), 1), (fx.hour1.clone(), 1)], "typed prompts only");
+    let active: Vec<u64> = s["activity"].as_array().unwrap().iter().map(|a| a["active_seconds"].as_u64().unwrap()).collect();
+    assert_eq!(active, vec![240, 60], "work only: not the hour between the two prompts");
     let o = session(payload, &fx.other);
     assert_eq!((o["repo"].is_null(), o["folder"].as_str()), (true, Some("elsewhere")), "missing folder: no repo");
     // Nothing written, nothing sent.
@@ -1059,12 +1061,14 @@ fn usage_show_totals_locally() {
     assert_eq!(report["total"]["sessions"], 2);
     let opus = report["rows"].as_array().unwrap().iter().find(|r| r["key"] == "claude-opus-5-5").unwrap();
     assert_eq!(opus["output"], 58);
+    assert!(opus.get("active_seconds").is_none(), "not per model");
     let (_, out, _) = librarian_with(h, &["usage", "show", "--by", "env"], &[], None);
-    assert!(out.contains("t3-code") && out.contains("Turns"), "{out}");
+    assert!(out.contains("t3-code") && out.contains("Turns") && out.contains("Active") && out.contains("6m"), "{out}");
     let (_, out, _) = librarian_with(h, &["usage", "show", "--by", "repo", "--json"], &[], None);
     let keys: Vec<String> = json_of(&out)["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect();
     assert!(keys.contains(&"acme/app".to_string()), "{keys:?}");
     assert_eq!(json_of(&out)["total"]["turns"], 3);
+    assert_eq!(json_of(&out)["total"]["active_seconds"], 360);
 }
 
 #[test]

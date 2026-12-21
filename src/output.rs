@@ -799,6 +799,12 @@ pub fn print_usage_checks(checks: &[crate::doctor::UsageCheck]) {
     }
 }
 
+/// `1h23`, `45m`: a duration to the minute.
+fn hours_minutes(seconds: u64) -> String {
+    let minutes = (seconds + 30) / 60;
+    if minutes < 60 { format!("{minutes}m") } else { format!("{}h{:02}", minutes / 60, minutes % 60) }
+}
+
 pub fn print_usage_show(report: &crate::usage::ShowReport) {
     use crate::usage::ShowBy;
     if report.rows.is_empty() {
@@ -818,6 +824,7 @@ pub fn print_usage_show(report: &crate::usage::ShowReport) {
     let mut header = vec![first, "Sessions", "Requests", "Input", "Output", "Cache write", "Cache read", "Total"];
     if with_turns {
         header.push("Turns");
+        header.push("Active");
     }
     table.set_header(header);
     let row = |r: &crate::usage::ShowRow| {
@@ -833,6 +840,7 @@ pub fn print_usage_show(report: &crate::usage::ShowReport) {
         ];
         if with_turns {
             cells.push(Cell::new(r.turns.unwrap_or(0)));
+            cells.push(Cell::new(hours_minutes(r.active_seconds.unwrap_or(0))));
         }
         cells
     };

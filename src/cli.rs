@@ -373,7 +373,7 @@ pub enum Commands {
     },
 
     /// Report Claude Code token usage to Milestone: connect this machine, push, check, or show
-    /// local totals. Sends counts, the names of the skills and commands used, and session
+    /// local totals. Sends counts, active time, the names of the skills and commands used, and session
     /// metadata only (never prompts, replies, file paths or tool data). Reporting is on exactly when a usage token is found
     Usage {
         #[command(subcommand)]
@@ -448,7 +448,8 @@ pub enum UsageAction {
         json: bool,
     },
 
-    /// Local token totals from Claude Code transcripts (no network, no token needed).
+    /// Local totals from Claude Code transcripts: tokens, turns and active time (how long the
+    /// agents were working). No network, no token needed.
     /// Sessions excluded by `[usage] exclude` are left out
     Show {
         /// Window (e.g. `7d`, `24h`): only the hours inside it are counted, even for sessions that
