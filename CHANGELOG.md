@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.0](https://github.com/techguysServers/the-librarian/compare/v1.10.0...v1.11.0) (2026-12-21)
+
+
+### Features
+
+* report skills used and cloud session health to Milestone ([#28](https://github.com/techguysServers/the-librarian/issues/28)) ([754e09f](https://github.com/techguysServers/the-librarian/commit/754e09fdc23347ea7bbbd0684c3e93992e6e0f85))
+
 ## [1.10.0](https://github.com/techguysServers/the-librarian/compare/v1.9.0...v1.10.0) (2026-12-21)
 
 
