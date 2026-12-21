@@ -12,6 +12,7 @@ pub mod explain;
 pub mod frontmatter;
 pub mod git;
 pub mod hash;
+pub mod http;
 pub mod inventory;
 pub mod lock;
 pub mod output;
