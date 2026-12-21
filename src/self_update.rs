@@ -6,9 +6,9 @@
 //! running binary's folder: the new binary replaces this one in place, and the installer leaves
 //! PATH and shell profiles alone. That works for installer and `cargo install` copies alike.
 //!
-//! Claude Code cloud is the exception: its GitHub proxy only serves the repos attached to the
-//! session, so release downloads fail there. In the cloud the latest version comes from the
-//! crates.io index and updating runs `cargo install the-librarian`.
+//! Claude Code cloud has a second way: its GitHub proxy has refused release downloads from repos
+//! not attached to the session. When GitHub fails there, the latest version comes from the
+//! crates.io index and updating runs `cargo install the-librarian` (a build, about 40 s).
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -90,8 +90,8 @@ pub fn crates_index() -> String {
         .unwrap_or_else(|| DEFAULT_CRATES_INDEX.to_string())
 }
 
-/// True in Claude Code cloud, where releases come from crates.io instead of GitHub.
-fn from_crates() -> bool {
+/// True in Claude Code cloud, where crates.io stands in when GitHub refuses.
+fn crates_fallback() -> bool {
     crate::usage::state::is_remote()
 }
 
@@ -171,9 +171,13 @@ pub fn fetch_latest_crate(index: &str, timeout: StdDuration) -> Result<String> {
     parse_index(&text).with_context(|| format!("{index} lists no release"))
 }
 
-/// The latest version: GitHub releases, or crates.io in Claude Code cloud.
+/// The latest version on GitHub, or on crates.io when GitHub fails in Claude Code cloud.
 pub fn latest(timeout: StdDuration) -> Result<String> {
-    if from_crates() { fetch_latest_crate(&crates_index(), timeout) } else { fetch_latest(&releases_base(), timeout) }
+    let github = fetch_latest(&releases_base(), timeout);
+    if github.is_err() && crates_fallback() {
+        return fetch_latest_crate(&crates_index(), timeout);
+    }
+    github
 }
 
 /// The cached check when it is younger than the TTL (and not from the future).
@@ -249,13 +253,14 @@ fn installer_name() -> &'static str {
     if cfg!(windows) { "the-librarian-installer.ps1" } else { "the-librarian-installer.sh" }
 }
 
-/// Install release `version` into `dir` (the dist installer, or `cargo install` in Claude Code
-/// cloud), then check that the binary there reports `version`.
+/// Install release `version` into `dir` (the dist installer, or `cargo install` when that fails
+/// in Claude Code cloud), then check that the binary there reports `version`.
 pub fn install(version: &str, dir: &Path) -> Result<()> {
-    if from_crates() {
-        cargo_install(version, dir)?;
-    } else {
-        run_dist_installer(version, dir)?;
+    if let Err(e) = run_dist_installer(version, dir) {
+        if !crates_fallback() {
+            return Err(e);
+        }
+        cargo_install(version, dir).with_context(|| format!("The release installer failed too ({e:#})"))?;
     }
     let out = Command::new(binary_in(dir))
         .arg("--version")
