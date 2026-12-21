@@ -62,6 +62,7 @@ struct Line {
     entrypoint: Option<String>,
     version: Option<String>,
     timestamp: Option<String>,
+    uuid: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
     #[serde(rename = "isSidechain")]
@@ -99,6 +100,18 @@ struct Part {
     #[serde(rename = "type")]
     kind: Option<String>,
     text: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    input: Option<PartInput>,
+}
+
+/// A tool call's input: only the Skill tool's `skill` is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PartInput {
+    Skill { skill: String },
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
 }
 
 #[derive(Deserialize)]
@@ -163,6 +176,46 @@ fn is_turn(line: &Line) -> bool {
     }
 }
 
+/// Skills and commands a line used: `(key, name, typed)`. The key tells copies of one use apart
+/// from two uses. Names only: never a command's arguments.
+fn skill_uses(line: &Line, n: usize) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    let mut typed = |text: &str| {
+        // A typed `/name` is recorded as `<command-name>/name</command-name>`, at the start of the
+        // message or after `<command-message>`. Anything else quotes one.
+        if !text.trim_start().starts_with("<command-") {
+            return;
+        }
+        let name = text.split_once("<command-name>").and_then(|(_, r)| r.split_once("</command-name>")).map(|(n, _)| n.trim());
+        if let Some(name) = name.and_then(|n| n.strip_prefix('/')).filter(|n| !n.is_empty()) {
+            let id = line.uuid.clone().unwrap_or_else(|| n.to_string());
+            out.push((format!("typed:{id}"), name.to_string(), true));
+        }
+    };
+    match line.message.as_ref().and_then(|m| m.content.as_ref()) {
+        Some(Content::Text(s)) if line.kind.as_deref() == Some("user") => typed(s),
+        Some(Content::Parts(parts)) if line.kind.as_deref() == Some("user") => {
+            parts.iter().filter(|p| p.kind.as_deref() == Some("text")).filter_map(|p| p.text.as_deref()).for_each(typed);
+        }
+        Some(Content::Parts(parts)) => {
+            for (i, p) in parts.iter().enumerate() {
+                if p.kind.as_deref() != Some("tool_use") || p.name.as_deref() != Some("Skill") {
+                    continue;
+                }
+                if let Some(PartInput::Skill { skill }) = &p.input {
+                    let name = skill.trim().trim_start_matches('/');
+                    if !name.is_empty() {
+                        let id = p.id.clone().unwrap_or_else(|| format!("{n}.{i}"));
+                        out.push((format!("tool:{id}"), name.to_string(), false));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
 }
@@ -199,6 +252,9 @@ pub fn read_file(file: &TranscriptFile, agg: &mut Aggregator, only: Option<&BTre
             line.git_branch.as_deref(),
             line.cwd.as_deref(),
         );
+        for (key, name, typed) in skill_uses(&line, n) {
+            acc.skill(key, at, name, typed);
+        }
         if kind == "user" {
             if agent == Agent::Main && is_turn(&line) {
                 acc.turn(at);
@@ -275,6 +331,19 @@ mod tests {
         let b = sessions.iter().find(|s| s.id == "b").unwrap();
         assert_eq!(b.started_at.to_rfc3339(), "2026-12-02T09:00:00+00:00");
         assert!(b.activity.iter().all(|a| a.turns == 0));
+    }
+
+    #[test]
+    fn skill_uses_are_tool_calls_and_typed_names() {
+        let uses = |s: &str| skill_uses(&serde_json::from_str::<Line>(s).unwrap(), 7);
+        let tool = r#"{"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_1","name":"Skill","input":{"skill":"engineering:ui","args":"secret"}},
+            {"type":"tool_use","id":"toolu_2","name":"Write","input":{"skill":3,"content":"x"}},
+            {"type":"text","text":"<command-name>/quoted</command-name>"}]}}"#;
+        assert_eq!(uses(tool), vec![("tool:toolu_1".into(), "engineering:ui".into(), false)]);
+        let typed = r#"{"type":"user","uuid":"u1","message":{"content":"<command-message>plan</command-message>\n<command-name>/engineering:plan</command-name>\n<command-args>secret</command-args>"}}"#;
+        assert_eq!(uses(typed), vec![("typed:u1".into(), "engineering:plan".into(), true)]);
+        assert!(uses(r#"{"type":"user","message":{"content":"why does <command-name>/plan</command-name> show up?"}}"#).is_empty());
     }
 
     #[test]

@@ -268,7 +268,7 @@ fn find(all: &Papercuts, id: &str) -> Result<Papercut> {
 }
 
 /// Text that goes into a file: no credentials in URLs, and `~` for the home folder.
-fn clean(paths: &LibrarianPaths, text: &str) -> String {
+pub(crate) fn clean(paths: &LibrarianPaths, text: &str) -> String {
     let text = redact_credentials(text.trim());
     let home = paths.home_dir.to_string_lossy();
     // Only whole path components: `/home/me` must not eat the start of `/home/meg`.

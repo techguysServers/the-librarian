@@ -53,6 +53,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | What would an update change? | `librarian diff` (`-p` for the full text diff) |
 | Edit or open a PR to a team/git skill repo | `librarian worktree add <source\|item> <branch> --json` (then `worktree list` / `worktree remove`) |
 | How many tokens did Claude Code use? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
+| Which skills does the whole team use? | Milestone's AI usage page (needs usage reporting); `librarian stats` covers this machine only |
 | Is usage reporting to Milestone working? | `librarian usage status` |
 | Is librarian up to date? | `librarian self-update --check` |
 | Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>`; the user adds `LIBRARIAN_GITHUB_TOKEN` |

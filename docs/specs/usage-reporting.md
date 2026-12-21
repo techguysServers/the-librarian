@@ -13,7 +13,13 @@ Code CLI, T3 Code, Claude Desktop, Claude Code cloud) and **which repo / Milesto
 first version records the data and shows it plainly. Visibility, profitability and client billing
 are built on it later. Codex comes later as a second reader.
 
-Never sent: prompts, replies, file paths, tool inputs or outputs.
+Two things were added in librarian 1.11, without a new protocol version: the **skills and commands
+used** per session (which ones earn their place across a team, not only on one machine), and
+**session health** (how each Claude Code cloud session started, so a broken environment shows
+without opening a session in it).
+
+Never sent: prompts, replies, file paths, tool inputs or outputs. Skill and command names are sent,
+personal ones included; what was typed after a command is not.
 
 ## Decisions
 
@@ -28,6 +34,8 @@ Never sent: prompts, replies, file paths, tool inputs or outputs.
 | On/off | Reporting is on when the machine has a token, off after `disconnect`. |
 | Tokens | `connect --token-stdin`, or a device code approved in the browser. Approval through the Milestone MCP connector comes later. Tokens made this way have scope `usage` and last 365 days. |
 | Hook | Stop hook `librarian usage hook`, added only when a token is present, and the reason is always printed. It never slows a turn or fails. |
+| Skills | Names and counts per session × UTC hour, from the Skill tool calls and typed `/name` lines of the transcripts. |
+| Session health | `librarian cloud session` reports each start (update, sync, GitHub token set or not). Only there: a laptop has a person looking at it. |
 | Health | `librarian usage status [--check]`; `doctor` (offline checks + info hint when not connected); `doctor --remote` (network checks); Milestone's Connected machines page. |
 | Milestone v1 | Ingestion, Connected machines, one filterable AI usage table with CSV export, "Connect librarian" in the Connect agent menu. No charts, no cost yet. |
 | Other | Backfill 30 days on connect. Data kept forever. Machine name = hostname (`cloud` in Claude Code cloud), `--name` overrides. Payload carries `"v": 1`. |
@@ -54,6 +62,10 @@ Never sent: prompts, replies, file paths, tool inputs or outputs.
   applies). `projects.github_repos` holds `owner/name` strings.
 
 ## Protocol v1
+
+A breaking change bumps `v`. An optional field or a new route does not: a client must work against a
+Milestone that does not know it yet, and Milestone against a client that does not send it. Because
+an older Milestone ignores a new field and still accepts the push, **Milestone ships first**.
 
 Base URL: `https://app.groupmilestones.com` unless overridden (see Librarian → Endpoint).
 Authenticated requests send `Authorization: Bearer <token>`. All bodies are JSON. Every response
@@ -110,6 +122,9 @@ Request:
       ],
       "activity": [
         { "hour": "2026-12-09T21:00:00Z", "turns": 6, "first_at": "2026-12-09T21:00:01Z", "last_at": "2026-12-09T21:40:03Z" }
+      ],
+      "skills": [
+        { "hour": "2026-12-09T21:00:00Z", "kind": "skill", "name": "engineering:ui", "uses": 2, "last_at": "2026-12-09T21:31:10Z" }
       ]
     }
   ]
@@ -126,6 +141,10 @@ Field rules:
 - `turns`: user prompts typed in the main session that hour (not tool results, not meta lines,
   not subagent lines).
 - `usage` and `activity` may be empty arrays.
+- `skills` (optional, librarian 1.11): uses per hour × `kind` (`skill` or `command`) × `name` (1–200
+  chars, as Claude Code names it, plugin prefix included). `uses` ≥ 1, `last_at` within `hour`, no
+  two rows with the same hour, kind and name. The librarian leaves the field out when a session used
+  none.
 - Each push carries the session's **full running totals** for every bucket it has, not deltas.
 
 Server behavior:
@@ -134,6 +153,8 @@ Server behavior:
 - Upsert each usage bucket by (session, hour, model, agent) and each activity row by (session, hour):
   overwrite only when the incoming `last_at` ≥ stored `last_at`. Sending the same data twice changes
   nothing; an older total arriving late never replaces a newer one.
+- `skills` rows follow the same rule, by (session, hour, kind, name). A session sent without the
+  field leaves its stored rows alone.
 - The whole request is one transaction.
 
 200:
@@ -146,6 +167,38 @@ Server behavior:
 Errors: 400 bad JSON; 401 bad token; 413 more than 200 sessions or body over 5 MB; 422 a field fails
 the rules above (`error` names the field); 426 `v` is not supported:
 `{"error": "This version of librarian is too old for Milestone. Update it: run the install command again.", "min_version": 1}`.
+
+### `POST /api/agent-usage/health`
+
+How one cloud session started (librarian 1.11). Sent by `librarian cloud session`.
+
+```json
+{
+  "v": 1,
+  "client": { "name": "librarian", "version": "1.11.0" },
+  "host": "cloud",
+  "remote": true,
+  "session_id": "773d8a2c-3e1e-4878-a7b5-8d02de3ad271",
+  "reported_at": "2026-12-21T20:01:12Z",
+  "repos": ["acme/shop"],
+  "update": { "status": "updated", "from": "1.10.0", "error": null },
+  "sync": { "status": "ok", "error": null },
+  "github_token": true
+}
+```
+
+- `client.version`: the version running once the update step is over.
+- `repos`: at most 50, `owner/name` in lowercase: the session folder's own repo, else those of the
+  folders in it. They stand for the environment, which has no name a session can read. Repos in
+  `[usage] exclude` are left out, and a session with only such repos reports nothing.
+- `update.status`: `current`, `updated` (`from`: the version before), `failed` or `off`
+  (`LIBRARIAN_NO_UPDATE_CHECK`). `sync.status`: `ok`, `skipped` (an edited copy was left alone) or
+  `failed`.
+- `error`: null or at most 500 chars, one line, credentials removed and the home folder as `~`.
+- `github_token`: whether the variable is set. Never its value.
+
+One row per (user, session_id): a later report (a resumed or compacted session) replaces the
+earlier one. 200: `{ "v": 1 }`. Errors as for the push (400, 401, 413, 422, 426).
 
 ### Device code
 
@@ -237,6 +290,20 @@ environment's settings, then run `librarian claude-settings --apply` from the se
 - State: `<data dir>/usage-state.json` (last scan time; per session: last accepted hash and time,
   last error; last `unmatched_repos`; last successful push time). Written atomically. Separate from
   `state.json`.
+- Skills: one use per Skill tool call, and per typed `<command-name>` line. A typed name that is
+  neither a skill nor a command known here is a built-in (`/clear`) and is left out.
+- `usage-state.json` has a `format`, raised when a push gains something Milestone should also get
+  for sessions it already accepted. The first full push (`--since` 7 days or more, no `--session`)
+  after such a release reads the last 30 days again; it is repeated until it goes through.
+
+### Session health
+
+`librarian cloud session` sends its report after the sync, before it prints its lines: only with a
+usage token, and only when run as a hook (the hook JSON on stdin gives `session_id` and `cwd`; it
+waits for it 1 s at most). 5 s timeout, no retry. Whatever happens is a line in `cloud-session.log`,
+never a failed session. When the config could not be cloned there is no `[usage] exclude` to read, so
+the repos are sent; when it is there but invalid, the report goes without repos. An environment
+without `LIBRARIAN_USAGE_TOKEN` cannot report: it is missing from the list, not shown as broken.
 
 ### Claude Code settings
 
@@ -270,7 +337,8 @@ Claude Code is in use (`~/.claude` exists), and runs no other usage check.
 
 - `src/usage/mod.rs`: aggregation into sessions and buckets, repo lookup, exclude, payload, hashing
 - `src/usage/claude.rs`: Claude transcript reader
-- `src/usage/milestone.rs`: HTTP client (`/me`, push, device code); the only file that knows URLs
+- `src/usage/health.rs`: session health report
+- `src/usage/milestone.rs`: HTTP client (`/me`, push, health, device code); the only file that knows URLs
 - `src/usage/state.rs`: `usage-state.json`, token and machine files
 - Command handlers in `main.rs`, flags in `cli.rs`, checks in `doctor.rs`, hook in
   `claude_settings.rs`. HTTP: `ureq` with rustls (must build for the musl targets in
@@ -289,7 +357,7 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 
 - `api_tokens.scope text not null default 'full' check (scope in ('full','usage'))`.
 - `withApiToken`: a `usage` token gets 403 `{"error": "This token can only report usage"}` on every
-  route except `/api/agent-usage` and `/api/agent-usage/me`. `full` tokens work on those too.
+  route except `/api/agent-usage`, `/api/agent-usage/health` and `/api/agent-usage/me`. `full` tokens work on those too.
 - Settings → API tokens shows each token's scope.
 
 ### Tables
@@ -302,6 +370,9 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
   cache_read_tokens (bigint), web_searches, first_at, last_at; unique (agent_session_id, hour, model, agent).
 - `agent_activity`: agent_session_id (cascade), team_id, user_id, hour, turns, first_at, last_at;
   unique (agent_session_id, hour).
+- `agent_skill_uses`: agent_session_id (cascade), team_id, user_id, hour, kind, name, uses, last_at;
+  unique (agent_session_id, hour, kind, name).
+- `agent_session_health`: one row per (user_id, session_id), with the fields of the health report.
 - `agent_device_codes`: device_code_hash (unique), user_code (unique while pending), name, status
   (`pending`/`approved`/`denied`/`consumed`), approved_by, team_id, token_id, plaintext token held
   only between approval and the first successful poll (then cleared), last_polled_at, expires_at,
@@ -318,6 +389,9 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
   project (or the repo, or "unassigned"), environment, model, with requests, the token kinds, total
   tokens and turns. Filters: period, person (admins), project, environment. CSV export of the
   filtered rows. Members see only themselves.
+- **Skills used** (on the AI usage page): uses, sessions, people and last use per skill or command.
+- **Cloud session health** (settings): the latest report per person and set of repos, those with a
+  problem first.
 - **Connected machines** (settings): per user and host: environments seen, librarian version, token
   name, last report; flagged when silent for 7 days. Admins see the team's.
 - **`/connect`**: device-code approval page.
@@ -330,7 +404,8 @@ buckets; turns; repo normalization (HTTPS, SSH, `.git`, none, missing `cwd`); ex
 sessions sent; a failed push is retried next time; `--dry-run` sends nothing; `hook` exits 0 on bad
 stdin, no token, unreachable server; `connect` via `--token-stdin` and a fake device-code flow; token
 file 0600; env beats file; endpoint precedence; `claude-settings` adds the Stop hook only with a token
-and says why either way; `disconnect` removes only its entry; every `usage status` check; `doctor`
+and says why either way; `disconnect` removes only its entry; skills sent, and caught up once; health
+sent by `cloud session`, and a refusal that changes nothing for the session; every `usage status` check; `doctor`
 adds only the Info line without a token; 426 surfaces the server's message.
 
 Milestone: scope enforcement (usage token 403 elsewhere, full token accepted), validation (422s, 413,
@@ -344,4 +419,4 @@ cloud setup script sees `LIBRARIAN_USAGE_TOKEN` (else the Stop hook is added alw
 ## Later
 
 Approval through the Milestone MCP connector (`approve_librarian_connection`); `get_ai_usage` MCP
-tool; cost from a price table; charts and per-project cards; Codex reader; skills used per session.
+tool; cost from a price table; charts and per-project cards; Codex reader.
