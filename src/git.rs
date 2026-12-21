@@ -102,14 +102,15 @@ pub fn clone(url: &str, dest: &Path) -> Result<()> {
     run_git(&["clone", "-q", url, dest_str], None).map(|_| ())
 }
 
-pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<()> {
+/// Clone `repo_url` into `dest` unless it is there. True when it cloned, so the copy is current.
+pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<bool> {
     if dest.join(".git").exists() {
         // Keep origin URL aligned if user changed it in librarian.toml
         let current = run_git(&["remote", "get-url", "origin"], Some(dest)).unwrap_or_default();
         if current != repo_url {
             run_git(&["remote", "set-url", "origin", repo_url], Some(dest))?;
         }
-        return Ok(());
+        return Ok(false);
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -118,7 +119,7 @@ pub fn ensure_cloned(repo_url: &str, dest: &Path) -> Result<()> {
         .to_str()
         .with_context(|| format!("Non-UTF8 path: {}", dest.display()))?;
     run_git(&["clone", "--quiet", repo_url, dest_str], None)?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn fetch_origin(repo_dir: &Path) -> Result<()> {
@@ -168,8 +169,8 @@ pub fn resolve_latest_ref(repo_dir: &Path, git_ref: Option<&str>) -> String {
     }
 }
 
-pub fn checkout_latest(repo_dir: &Path, git_ref: Option<&str>) -> Result<String> {
-    fetch_origin(repo_dir)?;
+/// Check out the newest commit of `git_ref` that `repo_dir` has already fetched.
+pub fn checkout_fetched(repo_dir: &Path, git_ref: Option<&str>) -> Result<String> {
     let target_ref = resolve_latest_ref(repo_dir, git_ref);
     run_git(&["checkout", "--quiet", "--detach", &target_ref], Some(repo_dir))?;
     head_commit(repo_dir)

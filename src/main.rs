@@ -25,7 +25,7 @@ use the_librarian::sync::{SyncOptions, SyncReport};
 use the_librarian::usage::state::{self as usage_state, Machine, Token};
 use the_librarian::usage::{self, PushOptions, ShowBy};
 use the_librarian::{
-    builtin, claude_settings, cloud, explain, git, output, papercut, report, scaffold, self_update, stats, status, sync, worktree,
+    builtin, claude_settings, cloud, cloud_repos, explain, git, output, papercut, report, scaffold, self_update, stats, status, sync, worktree,
 };
 
 fn main() -> ExitCode {
@@ -120,6 +120,7 @@ fn run() -> Result<ExitCode> {
         Commands::Cloud { action: CloudAction::Session { remote, token_env } } => {
             return Ok(cmd_cloud_session(&paths, &remote, &token_env));
         }
+        Commands::Cloud { action: CloudAction::Repos { json } } => cmd_cloud_repos(&paths, json),
         Commands::Usage { action } => cmd_usage(&paths, action),
     };
     if notify {
@@ -1181,6 +1182,8 @@ struct CloudSetupReport {
     session_hook: String,
     settings_file: String,
     changed: bool,
+    /// Each repo's own setup script.
+    repos: Vec<cloud_repos::RepoRun>,
 }
 
 /// `librarian cloud setup`: the setup script's part (no environment variables there).
@@ -1198,11 +1201,21 @@ fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_d
     // The session hook first: `claude-settings` then sees it and adds no separate `status --warn`.
     let hook = claude_settings::set_session_hook(paths, &command, cloud::SESSION_TIMEOUT_SECS)?;
     let settings = claude_settings::run(paths, true, true)?;
+    // Last, so a repo's script can never keep librarian out of the session. It is not an error
+    // either: a failing setup script can keep the session from starting, and the hook retries.
+    let repos = std::env::current_dir()
+        .map_err(anyhow::Error::from)
+        .and_then(|cwd| cloud_repos::run(paths, &cloud_repos::find(&cwd)?, &[token_env, usage_state::TOKEN_ENV]))
+        .unwrap_or_else(|e| {
+            eprintln!("{} {} not run: {e:#}", "warn:".yellow().bold(), cloud_repos::SCRIPT);
+            Vec::new()
+        });
     let report = CloudSetupReport {
         link: link.as_ref().map(|l| l.display().to_string()),
         session_hook: command,
         settings_file: settings.settings_file.display().to_string(),
         changed: hook.changed || settings.changed,
+        repos,
     };
     if json {
         print_json(&report)?;
@@ -1217,8 +1230,38 @@ fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_d
             report.settings_file,
             if report.changed { "updated (usage Stop hook included)" } else { "already up to date" }
         );
+        print_repo_runs(&report.repos);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `librarian cloud repos`: each repo's own setup script.
+fn cmd_cloud_repos(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
+    let repos = cloud_repos::find(&std::env::current_dir()?)?;
+    let runs = cloud_repos::run(paths, &repos, &[cloud::DEFAULT_TOKEN_ENV, usage_state::TOKEN_ENV])?;
+    if json {
+        print_json(&runs)?;
+    } else if runs.is_empty() {
+        println!("No repo here has a {}.", cloud_repos::SCRIPT);
+    } else {
+        print_repo_runs(&runs);
+        println!("finished");
+    }
+    let failed = runs.iter().any(|r| r.outcome == cloud_repos::Outcome::Failed);
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+fn print_repo_runs(runs: &[cloud_repos::RepoRun]) {
+    use cloud_repos::{Outcome, SCRIPT};
+    for r in runs {
+        match r.outcome {
+            Outcome::Done => println!("{} {}: {SCRIPT} done in {:.1}s", "ok".green().bold(), r.repo, r.seconds),
+            Outcome::Unchanged => println!("{} {}: {SCRIPT} skipped, nothing changed", "ok".green().bold(), r.repo),
+            Outcome::Failed => {
+                eprintln!("{} {}: {} (log: {})", "warn:".yellow().bold(), r.repo, r.error.as_deref().unwrap_or_default(), r.log)
+            }
+        }
+    }
 }
 
 /// `librarian cloud session`: the SessionStart hook. Prints one line for the agent (then any
@@ -1341,6 +1384,24 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
             let first = format!("{e:#}").lines().next().unwrap_or_default().chars().take(200).collect::<String>();
             println!("librarian: setup failed ({first}), see {}", log_path.display());
         }
+    }
+    // 3. Packages of repos that changed since the environment was built and cached.
+    let changed = std::env::current_dir().map_err(anyhow::Error::from).and_then(|cwd| {
+        let repos: Vec<_> = cloud_repos::find(&cwd)?.into_iter().filter(|r| r.changed()).map(|r| r.name).collect();
+        if repos.is_empty() {
+            return Ok(None);
+        }
+        let summary = cloud_repos::start_in_background(paths, &cwd, &[token_env, usage_state::TOKEN_ENV])?;
+        Ok(Some((repos.join(", "), summary)))
+    });
+    match changed {
+        Ok(None) => {}
+        Ok(Some((repos, summary))) => println!(
+            "librarian: installing the packages of {repos} in the background ({} is new or changed). Before you build or test there, wait until {} ends with `finished`",
+            cloud_repos::SCRIPT,
+            summary.display()
+        ),
+        Err(e) => println!("librarian: could not check {} ({e:#})", cloud_repos::SCRIPT),
     }
     drop(log);
     if let Ok(exe) = std::env::current_exe()

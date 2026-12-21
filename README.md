@@ -231,13 +231,31 @@ build, is cached, and cannot read the environment's variables; the container is 
 each session. So the setup script only installs librarian and hands over to it:
 
 ```bash
-cargo install the-librarian --locked
+set -o pipefail
+curl -LsSf https://github.com/techguysServers/the-librarian/releases/latest/download/the-librarian-installer.sh | sh || cargo install the-librarian --locked
 "$HOME/.cargo/bin/librarian" cloud setup --remote https://github.com/<you>/librarian-config.git
 ```
 
-Use `cargo install` (crates.io), not the GitHub installer: a cloud session's GitHub proxy only
-serves the repos attached to the session, so downloading a release from GitHub fails there (HTTP
-404). crates.io is on the default allowlist. The build takes about a minute.
+The installer downloads a prebuilt binary in about 2 seconds. `cargo install` is the way out for a
+session whose GitHub proxy refuses the download (it has, for repos not attached to the session): it
+builds from crates.io, in about 40 seconds.
+
+**A repo's own packages** go in `scripts/cloud-setup.sh` in that repo, not in the setup script:
+
+```bash
+#!/bin/bash
+set -e
+npm ci
+```
+
+`cloud setup` runs that script in the current repo, or in each repo directly in the current folder
+(where a session with several repos starts), all at the same time, from the repo's root. So keep it
+the last line, and don't `cd` before it. A script that fails is a warning, and the session tries it
+again. Claude Code caches the result for about two days and does not rebuild it when a repo
+changes, so each session compares the script and the repo's tracked lockfiles with the last
+successful run; when they differ it runs the script again in the background and tells the agent
+which file to watch before it builds. The scripts don't see librarian's tokens. To run them
+yourself: `librarian cloud repos`.
 
 Then add `LIBRARIAN_GITHUB_TOKEN` (the token above; `--token-env` picks another name) to the
 environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--link-dir`), makes
@@ -245,8 +263,8 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
 `librarian-bootstrap` hook) and applies `claude-settings --apply --usage-hook`. Each session,
 `cloud session`:
 
-1. updates librarian to the latest release (checked on crates.io, installed with `cargo install`),
-   then lets the new binary do the rest, so a new release reaches the environment without editing
+1. updates librarian to the latest release (the prebuilt one from GitHub, or crates.io and
+   `cargo install` when GitHub refuses), then lets the new binary do the rest, so a new release reaches the environment without editing
    or rebuilding it;
 2. gives the token to the config repo and to each `https://github.com/` source in its
    librarian.toml, one git credential helper per exact repo (never the whole owner, so the
@@ -259,7 +277,8 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
    saved or published after the session started arrive with `librarian pull` (which in the cloud
    also moves team sources to their latest commit), followed by any `librarian status --warn`
    line. On a failure it prints `librarian: setup failed (<reason>), see <data
-   folder>/cloud-session.log`. It always exits 0.
+   folder>/cloud-session.log`. It always exits 0;
+4. runs the `scripts/cloud-setup.sh` of each repo that changed, in the background (above).
 
 With limited network access, keep **Allow package managers** checked (crates.io) and add
 `app.groupmilestones.com` for usage reporting.
@@ -289,8 +308,9 @@ token is missing.
 | `librarian diff [-p]` | What `update` would bring: added, removed and changed items with the commits that touched them |
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
-| `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
+| `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook, then run each repo's `scripts/cloud-setup.sh`. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
 | `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config, install the latest team skills (`update`), print one line. Always exits 0 |
+| `librarian cloud repos [--json]` | Run `scripts/cloud-setup.sh` in the current repo, or in each repo directly in the current folder, at the same time. Skips a repo whose script and lockfiles have not changed since it last succeeded. Exits 1 when one fails |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
 Codex sessions in `~/.codex/sessions`. Cursor and Gemini CLI keep no comparable logs. Nothing is

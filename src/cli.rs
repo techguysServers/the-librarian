@@ -588,7 +588,8 @@ pub enum CloudAction {
     /// For the environment's setup script, which runs once per build without the environment's
     /// variables: link librarian into --link-dir so hooks find it, make `librarian cloud session`
     /// the first SessionStart hook (replacing an older `librarian-bootstrap` hook), and apply
-    /// `claude-settings --apply --usage-hook`
+    /// `claude-settings --apply --usage-hook`. Then run each repo's scripts/cloud-setup.sh as
+    /// `librarian cloud repos` does; one that fails is a warning, and the session tries it again
     Setup {
         /// The config repo each session clones
         #[arg(long, value_name = "URL")]
@@ -612,7 +613,8 @@ pub enum CloudAction {
     /// update` (team sources at their latest commit), then prints `librarian status --warn`.
     /// Always exits 0 and prints `librarian: skills synced` plus a line telling the agent to run
     /// `librarian pull` for skills saved or published later, or
-    /// `librarian: setup failed (...)`; details go to cloud-session.log in the data folder
+    /// `librarian: setup failed (...)`. Repos whose scripts/cloud-setup.sh or lockfiles changed
+    /// since it last succeeded get `librarian cloud repos` in the background. Details go to cloud-session.log in the data folder
     Session {
         /// The config repo to clone
         #[arg(long, value_name = "URL")]
@@ -620,5 +622,14 @@ pub enum CloudAction {
         /// The environment variable with the GitHub token
         #[arg(long, value_name = "NAME", default_value = crate::cloud::DEFAULT_TOKEN_ENV)]
         token_env: String,
+    },
+
+    /// Run scripts/cloud-setup.sh (a repo's own packages) in the current repo, or in each repo
+    /// directly in the current folder, all at the same time. Skips a repo whose script and
+    /// lockfiles are unchanged since it last succeeded. Exits 1 when a script fails
+    Repos {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }

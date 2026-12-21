@@ -31,6 +31,8 @@ fn librarian_exe(
     use std::process::Stdio;
     let mut cmd = Command::new(exe);
     cmd.args(args)
+        // Not this repo: `cloud setup` and `cloud session` would run its scripts/cloud-setup.sh.
+        .current_dir(home)
         .env("LIBRARIAN_HOME", home)
         .env("HOME", home)
         .env("GIT_AUTHOR_NAME", "Test")
@@ -1710,17 +1712,18 @@ chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
     let exe = installed_copy(home.path());
     let server = releases("99.0.0", Some(INSTALLER));
     let env = release_env(&server);
-    let (code, out, err) =
-        librarian_exe(&exe, home.path(), &["cloud", "session", "--remote", "/nowhere"], &with(&env, &[]), None);
+    // No cargo on PATH is needed in the cloud either: the prebuilt release comes first.
+    let env = with(&env, &[("CLAUDE_CODE_REMOTE", "true")]);
+    let (code, out, err) = librarian_exe(&exe, home.path(), &["cloud", "session", "--remote", "/nowhere"], &env, None);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), format!("new binary: session --remote /nowhere, updated from {VERSION}"));
 }
 
-/// In Claude Code cloud the GitHub proxy blocks release downloads, so `cloud session` asks the
-/// crates.io index and updates with `cargo install` (a fake cargo here).
+/// When GitHub refuses in Claude Code cloud (its proxy has blocked release downloads), `cloud
+/// session` asks the crates.io index and updates with `cargo install` (a fake cargo here).
 #[cfg(unix)]
 #[test]
-fn cloud_session_updates_from_crates_io_in_the_cloud() {
+fn cloud_session_falls_back_to_crates_io_when_github_refuses() {
     const CARGO: &str = r#"#!/bin/sh
 echo "$@" > "$CARGO_ARGS_FILE"
 while [ "$1" != "--root" ]; do shift; done
@@ -1757,7 +1760,7 @@ chmod +x "$2/bin/librarian.new" && mv "$2/bin/librarian.new" "$2/bin/librarian"
     let env = [
         ("LIBRARIAN_NO_UPDATE_CHECK", ""),
         ("CLAUDE_CODE_REMOTE", "true"),
-        // GitHub must not be asked in the cloud.
+        // GitHub refuses.
         ("LIBRARIAN_RELEASES_URL", "http://127.0.0.1:9"),
         ("LIBRARIAN_CRATES_INDEX_URL", index_url.as_str()),
         ("CARGO_ARGS_FILE", args_file.to_str().unwrap()),
@@ -1768,6 +1771,86 @@ chmod +x "$2/bin/librarian.new" && mv "$2/bin/librarian.new" "$2/bin/librarian"
     assert_eq!(out.trim(), format!("new binary: session --remote /nowhere, updated from {VERSION}"));
     let args = fs::read_to_string(&args_file).unwrap();
     assert!(args.starts_with("install the-librarian --locked --quiet --force --version 99.0.0 --root "), "{args}");
+}
+
+/// A repo in `<dir>/<name>` with a lockfile and `script` as its scripts/cloud-setup.sh.
+#[cfg(unix)]
+fn repo_with_setup(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+    let repo = dir.join(name);
+    write(&repo.join("scripts/cloud-setup.sh"), script);
+    write(&repo.join("app/package-lock.json"), "{}\n");
+    git(&repo, &["init", "-q"]);
+    commit_all(&repo, "setup");
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_setup_runs_each_repos_script_and_reruns_only_what_changed() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let api = repo_with_setup(h, "api", "echo run >> runs\ntest -z \"$LIBRARIAN_GITHUB_TOKEN\" || echo leaked >> runs\n");
+    // Fails until the file `fixed` is there.
+    let web = repo_with_setup(h, "web", "echo installing\necho no network >&2\ntest -f fixed\n");
+    fs::create_dir_all(h.join("not-a-repo/scripts")).unwrap();
+    write(&h.join("not-a-repo/scripts/cloud-setup.sh"), "touch ran\n");
+    let runs = |repo: &Path| fs::read_to_string(repo.join("runs")).unwrap();
+    let env = [("LIBRARIAN_GITHUB_TOKEN", "secret")];
+
+    let link = h.join("link");
+    let setup = ["cloud", "setup", "--remote", "https://github.com/o/config.git", "--link-dir", link.to_str().unwrap()];
+    let (code, out, err) = librarian_with(h, &setup, &env, None);
+    assert_eq!(code, 0, "a failing repo script must not keep the session from starting: {err}");
+    assert!(out.contains("api: scripts/cloud-setup.sh done"), "{out}");
+    assert!(err.contains("web: scripts/cloud-setup.sh failed") && err.contains("no network"), "{err}");
+    assert_eq!(runs(&api), "run\n", "run once, in the repo, without the token");
+    assert!(!h.join("not-a-repo/ran").exists());
+    assert_eq!(git(&api, &["status", "--porcelain"]), "?? runs", "the stamp is not in the working tree");
+
+    // The failed one is tried again, the other is not.
+    let (code, out, _) = librarian(h, &["cloud", "repos", "--json"]);
+    assert_eq!(code, 1);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&report[0]["outcome"], &report[1]["outcome"]), (&"unchanged".into(), &"failed".into()));
+    write(&web.join("fixed"), "");
+    assert_eq!(librarian(h, &["cloud", "repos"]).0, 0);
+
+    // A changed lockfile runs that repo again.
+    write(&api.join("app/package-lock.json"), "{\"v\":2}\n");
+    let (code, out, _) = librarian(h, &["cloud", "repos"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("web: scripts/cloud-setup.sh skipped"), "{out}");
+    assert_eq!(runs(&api), "run\nrun\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_session_installs_changed_packages_without_waiting_for_them() {
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let config = tempdir().unwrap();
+    let remote = config_repo(config.path());
+    let api = repo_with_setup(h, "api", "while [ ! -f go ]; do sleep 0.05; done\ntouch installed\n");
+    let args = ["cloud", "session", "--remote", remote.as_str()];
+
+    // Returns while the script is still waiting for `go`.
+    let (code, out, _) = librarian(h, &args);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("librarian: skills synced\n"), "{out}");
+    assert!(out.contains("installing the packages of api in the background"), "{out}");
+    assert!(!api.join("installed").exists());
+    write(&api.join("go"), "");
+    let summary = h.join(".local/share/librarian/cloud-repos/summary.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(&summary).unwrap().ends_with("finished\n") {
+        assert!(std::time::Instant::now() < deadline, "the script outlives the hook and finishes");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(api.join("installed").exists());
+
+    // Nothing changed since: nothing to say.
+    let (_, out, _) = librarian(h, &args);
+    assert!(!out.contains("background"), "{out}");
 }
 
 // `librarian papercut` and `librarian report`.
