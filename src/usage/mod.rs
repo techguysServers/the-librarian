@@ -754,7 +754,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
         }
         let payload = SessionPayload::new(d, repo, &known);
         let hash = payload.hash();
-        if st.sessions.get(&d.id).and_then(|s| s.hash.as_deref()) == Some(hash.as_str()) {
+        if !catch_up && st.sessions.get(&d.id).and_then(|s| s.hash.as_deref()) == Some(hash.as_str()) {
             report.unchanged += 1;
             changes.checked.push(d.id.clone());
             continue;

@@ -1837,6 +1837,16 @@ fn usage_push_sends_the_skills_used_and_catches_up_once() {
     // Once: the next push reads only what changed.
     let (_, out, _) = librarian_with(h, &["usage", "push", "--json"], &env, None);
     assert_eq!(json_of(&out)["sessions_read"], 0, "{out}");
+
+    // An update that corrects the figures sends every session again, also those it computes the
+    // same: Milestone cannot tell them from the wrong ones, which it no longer keeps.
+    let state = h.join(".local/share/librarian/usage-state.json");
+    let mut st = json_of(&fs::read_to_string(&state).unwrap());
+    st["format"] = 3.into();
+    write(&state, &st.to_string());
+    let (_, out, _) = librarian_with(h, &["usage", "push", "--json"], &env, None);
+    let report = json_of(&out);
+    assert_eq!((&report["accepted"], &report["unchanged"]), (&2.into(), &0.into()), "{out}");
 }
 
 #[cfg(unix)]
