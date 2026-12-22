@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.15.0](https://github.com/techguysServers/the-librarian/compare/v1.14.1...v1.15.0) (2026-12-22)
+
+
+### Features
+
+* install the skills Milestone serves, without a GitHub token ([#38](https://github.com/techguysServers/the-librarian/issues/38)) ([c205859](https://github.com/techguysServers/the-librarian/commit/c20585943927f59fb21b2c6f48f3d24481c9c79b))
+
 ## [1.14.1](https://github.com/techguysServers/the-librarian/compare/v1.14.0...v1.14.1) (2026-12-22)
 
 
