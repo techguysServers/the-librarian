@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.13.1](https://github.com/techguysServers/the-librarian/compare/v1.13.0...v1.13.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* never count a wait as active time ([#34](https://github.com/techguysServers/the-librarian/issues/34)) ([eef2276](https://github.com/techguysServers/the-librarian/commit/eef227600d7cc93f836223d1d3db4a28d9ca28a8))
+
 ## [1.13.0](https://github.com/techguysServers/the-librarian/compare/v1.12.0...v1.13.0) (2026-12-21)
 
 
