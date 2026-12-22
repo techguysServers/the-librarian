@@ -295,24 +295,33 @@ environment's settings, then run `librarian claude-settings --apply` from the se
   `state.json`.
 - Skills: one use per Skill tool call, and per typed `<command-name>` line. A typed name that is
   neither a skill nor a command known here is a built-in (`/clear`) and is left out.
-- `usage-state.json` has a `format`, raised when a push gains something Milestone should also get
-  for sessions it already accepted. The first full push (`--since` 7 days or more, no `--session`)
-  after such a release reads the last 30 days again; it is repeated until it goes through.
+- `usage-state.json` has a `format`, raised when a push gains or corrects something Milestone
+  should also get for sessions it already accepted. The first full push (`--since` 7 days or more,
+  no `--session`) after such a release reads the last 30 days again; it is repeated until it goes
+  through.
 
 ### Active time
 
 How long the agent was working in a session: from a prompt to its last reply, model and tool calls
-included, never the wait for the next prompt. Read from the timestamps of the transcripts:
+included, never the wait for the next prompt. **It may be short, never long**: when a gap could be
+work or a wait, it does not count. Read from the timestamps of the transcripts:
 
-- The gap between two lines counts when the agent had work left after the first one: a prompt to
-  answer, a tool running, or a reply still being written (lines with the same `requestId`). After a
-  reply that ends the turn, an interruption or a local command's output, nothing counts until the
-  next prompt.
+- The gap between two lines counts when the agent had work left after the first one (a prompt to
+  answer, a tool running, or a reply still being written, meaning lines with the same `requestId`)
+  and the second one is the agent's. After a reply that ends the turn, an interruption or a local
+  command's output, nothing counts until the next prompt.
+- A turn can also end on a tool's result, with no reply after it. Claude Code marks some of those
+  results (`mcpMeta._meta["claude/endTurn"]`). Marked or not, the gap between a tool's result and a
+  prompt never counts.
+- The gap between a tool call and a prompt counts only when the tool's result comes after the
+  prompt. Otherwise the session had died during the call.
 - Waiting for the person is not work: the time until the answer to `AskUserQuestion` or
-  `ExitPlanMode` is left out.
-- A gap over 10 minutes counts as 10 when the agent carries on after it, and as 0 when a new prompt
-  follows. A tool call waiting for a permission, or a laptop put to sleep, looks like a tool that
-  runs, so a single command longer than 10 minutes is undercounted.
+  `ExitPlanMode` is left out, and so is the time before the result of a tool a person was asked to
+  allow (`permissionDecision.source` starts with `user`), the tool's own time included.
+- A gap over 10 minutes 30 seconds does not count at all: a command runs in the foreground for 10
+  minutes at most, and a longer silence can be a laptop put to sleep.
+- What the transcript does not show still counts, up to that limit: an approval asked outside Claude
+  Code (by an MCP server or a connector) looks like a tool that runs.
 - Subagents working beside the main agent count once: this is the time a session was busy, not the
   sum of its agents. Two sessions at the same time count twice.
 - Split per UTC hour, in whole seconds. `usage show` rounds to the minute.
@@ -425,7 +434,7 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 ## Tests
 
 Librarian: dedup by `requestId`; subagent lines counted under the parent, as `subagent`; hour
-buckets; turns; active time (idle, long silence, overlap, hour split); repo normalization (HTTPS, SSH, `.git`, none, missing `cwd`); exclude; only changed
+buckets; turns; active time (idle, long silence, permission, dead turn, overlap, hour split); repo normalization (HTTPS, SSH, `.git`, none, missing `cwd`); exclude; only changed
 sessions sent; a failed push is retried next time; `--dry-run` sends nothing; `hook` exits 0 on bad
 stdin, no token, unreachable server; `connect` via `--token-stdin` and a fake device-code flow; token
 file 0600; env beats file; endpoint precedence; `claude-settings` adds the Stop hook only with a token

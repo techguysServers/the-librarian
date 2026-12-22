@@ -239,9 +239,10 @@ fn system_host_name() -> String {
     if first.is_empty() { "unknown".to_string() } else { first }
 }
 
-/// What this librarian sends. Raised when a push gains something Milestone should also get for
-/// sessions it already accepted: 1 added the skills used, 2 the active time.
-pub const FORMAT: u32 = 2;
+/// What this librarian sends. Raised when a push gains or corrects something Milestone should also
+/// get for sessions it already accepted: 1 added the skills used, 2 the active time, 3 took
+/// waits out of it.
+pub const FORMAT: u32 = 3;
 
 /// `usage-state.json`: what was pushed and accepted, per session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
