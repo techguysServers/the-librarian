@@ -55,12 +55,14 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | How many tokens did Claude Code use, how long did the agents work? | `librarian usage show --since 7d --by day\|repo\|env\|model` (local, nothing sent) |
 | Which skills does the whole team use? | Milestone's AI usage page (needs usage reporting); `librarian stats` covers this machine only |
 | Is usage reporting to Milestone working? | `librarian usage status` |
-| Is librarian up to date? | `librarian self-update --check` |
+| Is librarian up to date, does it update itself? | `librarian background status` (a job at login and every 30 minutes updates librarian and the skills; `background run` does it now) |
 | Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>`; a repo's own packages go in its `scripts/cloud-setup.sh`, which that command runs (`librarian cloud repos` runs it again); the user adds `LIBRARIAN_GITHUB_TOKEN` |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
 Sandbox "Operation not permitted", a file tool refusing to write under `~/.config/librarian`, or a `warn: Claude Code is not set up for librarian`: ask the user to run `librarian claude-settings --apply`; do not retry outside the sandbox or through the shell. Do not pipe `sync`, `update`, `save`, `new`, `adopt`; use `--json`.
+
+A session-start line saying background updates are failing: run `librarian background run`, fix what the failed step says (ask before touching the user's uncommitted edits), and tell the user in one line. Never run `librarian background off` unless the user asks.
 
 A session-start line saying a source has new or changed skills upstream: run `librarian update` without asking (it never overwrites a copy the user edited), then tell the user in one line what changed, e.g. "Updated team skills: new demo-video."
 

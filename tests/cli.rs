@@ -2083,3 +2083,226 @@ fn the_report_lists_only_unused_skills_that_logs_can_vouch_for() {
     assert_eq!(unused, ["idle"]);
     assert!(report["skills"]["logs_from"].is_string(), "{out}");
 }
+
+// `librarian background`. The service manager is a script that writes down its arguments.
+
+#[cfg(unix)]
+mod background {
+    use super::*;
+
+    /// (`LIBRARIAN_SERVICE_CTL`, the file it logs to)
+    fn fake_ctl(h: &Path) -> (String, std::path::PathBuf) {
+        let (script, log) = (h.join("ctl"), h.join("ctl.log"));
+        // By a child process, as for the fake cargo above.
+        let text = format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display());
+        let ok = Command::new("sh").args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(&script).arg(text).status().unwrap();
+        assert!(ok.success());
+        (script.to_string_lossy().into_owned(), log)
+    }
+
+    fn state(h: &Path) -> serde_json::Value {
+        let raw = fs::read_to_string(h.join(".local/share/librarian/background.json")).unwrap_or_else(|_| "{}".into());
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// Wait for a run started in the background to record its result.
+    fn finished_run(h: &Path) -> serde_json::Value {
+        for _ in 0..200 {
+            let s = state(h);
+            if s["last_run"].is_object() {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("no run finished: {}", fs::read_to_string(h.join(".local/share/librarian/background.log")).unwrap_or_default());
+    }
+
+    fn step<'a>(run: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        run["steps"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("no step {name}: {run}"))
+    }
+
+    #[test]
+    fn on_installs_the_service_and_off_removes_it_for_good() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let exe = installed_copy(h);
+        let (ctl, log) = fake_ctl(h);
+        let env = [("LIBRARIAN_SERVICE_CTL", ctl.as_str()), ("CI", ""), ("LIBRARIAN_USAGE_TOKEN", "secret-token")];
+        let (code, out, err) = librarian_exe(&exe, h, &["background", "on", "--json"], &env, None);
+        assert_eq!(code, 0, "{err}");
+        let on: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let files: Vec<&str> = on["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+        let text = fs::read_to_string(files[0]).unwrap();
+        let real = fs::canonicalize(&exe).unwrap();
+        assert!(text.contains(real.to_str().unwrap()), "{text}");
+        assert!(!text.contains("secret-token"), "a token never goes in the service file");
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(if cfg!(target_os = "macos") { "bootstrap gui/" } else { "--user restart librarian-background.timer" }), "{calls}");
+        assert_eq!(librarian_exe(&exe, h, &["background", "status", "--check"], &env, None).0, 0);
+
+        assert_eq!(librarian_exe(&exe, h, &["background", "off"], &env, None).0, 0);
+        assert!(files.iter().all(|f| !Path::new(f).exists()));
+        assert_eq!(librarian_exe(&exe, h, &["background", "status", "--check"], &env, None).0, 1);
+        // Neither `init` nor a session brings it back.
+        assert_eq!(librarian_exe(&exe, h, &["init"], &env, None).0, 0);
+        let (_, out, _) = librarian_exe(&exe, h, &["status", "--warn"], &env, None);
+        assert!(!out.contains("background"), "{out}");
+        assert_eq!(state(h)["mode"], "off");
+    }
+
+    #[test]
+    fn a_session_start_turns_it_on_once_and_puts_a_lost_service_back() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let exe = installed_copy(h);
+        assert_eq!(librarian_exe(&exe, h, &["init"], &[("CI", "")], None).0, 0);
+        assert_eq!(state(h)["mode"], serde_json::Value::Null, "never for a throwaway home");
+        let (code, _, err) = librarian_exe(&exe, h, &["background", "on"], &[], None);
+        assert_eq!(code, 1);
+        assert!(err.contains("LIBRARIAN_HOME is set"), "{err}");
+
+        let (ctl, _) = fake_ctl(h);
+        let env = [("LIBRARIAN_SERVICE_CTL", ctl.as_str()), ("CI", "")];
+        let (_, out, _) = librarian_exe(&exe, h, &["status", "--warn"], &env, None);
+        assert!(out.contains("now keeps itself and your skills up to date in the background"), "{out}");
+        let s = finished_run(h);
+        assert_eq!(s["mode"], "on");
+        assert_eq!(step(&s["last_run"], "skills")["status"], "ok");
+
+        let file = if cfg!(target_os = "macos") {
+            h.join("Library/LaunchAgents/com.github.techguysservers.librarian.plist")
+        } else {
+            h.join(".config/systemd/user/librarian-background.timer")
+        };
+        fs::remove_file(&file).unwrap();
+        let (_, out, _) = librarian_exe(&exe, h, &["status", "--warn"], &env, None);
+        assert_eq!(out, "", "nothing to tell anyone");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_run_brings_in_the_config_and_the_teams_skills() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let team = h.join("team");
+        write(&team.join("skills/one/SKILL.md"), "---\nname: one\ndescription: First.\n---\n\nOne\n");
+        git(&team, &["init", "-q", "-b", "main"]);
+        commit_all(&team, "one");
+        let origin = h.join("config.git");
+        git(h, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+        let config = h.join(".config/librarian");
+        assert_eq!(librarian(h, &["init", "--remote", origin.to_str().unwrap()]).0, 0);
+        git(&config, &["checkout", "-q", "-B", "main"]);
+        let (code, _, err) = librarian(h, &["add", &format!("file://{}", team.display()), "--name", "team"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(librarian(h, &["save"]).0, 0);
+
+        // The team publishes twice: the first run leaves librarian.lock edited, and another
+        // machine saves its own lock and a personal skill in between.
+        let publish = |name: &str| {
+            write(&team.join(format!("skills/{name}/SKILL.md")), &format!("---\nname: {name}\ndescription: New.\n---\n\nNew\n"));
+            commit_all(&team, name);
+        };
+        let run = || -> serde_json::Value {
+            let (code, out, err) = librarian(h, &["background", "run", "--json"]);
+            assert_eq!(code, 0, "{out}{err}");
+            serde_json::from_str(&out).unwrap()
+        };
+        publish("two");
+        run();
+        assert!(h.join(".claude/skills/two/SKILL.md").is_file());
+        assert!(git(&config, &["status", "--porcelain"]).contains("librarian.lock"));
+
+        let other = tempdir().unwrap();
+        let o = other.path();
+        assert_eq!(librarian(o, &["init", "--remote", origin.to_str().unwrap()]).0, 0);
+        assert_eq!(librarian(o, &["update"]).0, 0);
+        assert_eq!(librarian(o, &["new", "skill", "mine", "-d", "Mine.", "--sync"]).0, 0);
+        assert_eq!(librarian(o, &["save"]).0, 0);
+        publish("three");
+        write(&h.join(".claude/skills/one/SKILL.md"), "edited here\n");
+        let r = run();
+        assert!(step(&r, "config")["detail"].as_str().unwrap().contains("pulled 1 commit"), "{r}");
+        assert!(step(&r, "skills")["detail"].as_str().unwrap().contains("left alone"), "{r}");
+        assert!(h.join(".claude/skills/mine/SKILL.md").is_file());
+        assert!(h.join(".claude/skills/three/SKILL.md").is_file());
+        assert_eq!(fs::read_to_string(h.join(".claude/skills/one/SKILL.md")).unwrap(), "edited here\n");
+
+        // One step failing does not stop the others.
+        fs::rename(&origin, h.join("gone.git")).unwrap();
+        publish("four");
+        let (code, out, _) = librarian(h, &["background", "run", "--json"]);
+        assert_eq!(code, 1);
+        let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((&step(&r, "config")["status"], &step(&r, "skills")["status"]), (&"failed".into(), &"ok".into()));
+        assert!(h.join(".claude/skills/four/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn a_run_puts_the_hooks_back() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        assert_eq!(librarian(h, &["init"]).0, 0);
+        write(&h.join(".claude/settings.json"), r#"{"model":"opus"}"#);
+        assert_eq!(librarian(h, &["background", "run"]).0, 0);
+        let text = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+        assert!(text.contains("librarian status --warn") && text.contains("\"model\": \"opus\""), "{text}");
+        assert!(!text.contains("permissions") && !text.contains("librarian usage hook"), "{text}");
+        librarian(h, &["background", "run"]);
+        assert_eq!(fs::read_to_string(h.join(".claude/settings.json")).unwrap(), text);
+    }
+
+    #[test]
+    fn a_run_updates_librarian_and_the_new_binary_does_the_rest() {
+        const INSTALLER: &str = r#"#!/bin/sh
+dir="$THE_LIBRARIAN_UNMANAGED_INSTALL"
+cat > "$dir/librarian.new" <<'END'
+#!/bin/sh
+case "$1" in
+  --version) echo "librarian 99.0.0" ;;
+  background) echo "new binary: $1 $2, updated from $LIBRARIAN_BACKGROUND_UPDATED_FROM" ;;
+esac
+END
+chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
+"#;
+        let home = tempdir().unwrap();
+        let exe = installed_copy(home.path());
+        let server = releases("99.0.0", Some(INSTALLER));
+        let env = release_env(&server);
+        let (code, out, err) = librarian_exe(&exe, home.path(), &["background", "run"], &with(&env, &[]), None);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.trim(), format!("new binary: background run, updated from {VERSION}"));
+    }
+
+    #[test]
+    fn an_update_that_does_not_start_is_undone() {
+        let home = tempdir().unwrap();
+        let exe = installed_copy(home.path());
+        let broken = "#!/bin/sh\ncd \"$THE_LIBRARIAN_UNMANAGED_INSTALL\" && printf '#!/bin/sh\\nexit 3\\n' > new && chmod +x new && mv new librarian\n";
+        let server = releases("99.0.0", Some(broken));
+        let env = release_env(&server);
+        let (code, out, _) = librarian_exe(&exe, home.path(), &["background", "run"], &with(&env, &[]), None);
+        assert_eq!(code, 1);
+        assert!(out.contains("update: failed"), "{out}");
+        let version = Command::new(&exe).arg("--version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), format!("librarian {VERSION}"));
+        assert_eq!(fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1, "no leftover copy");
+    }
+
+    #[test]
+    fn in_the_cloud_the_stop_hook_starts_a_run_once_per_interval() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let exe = installed_copy(h);
+        let server = releases(VERSION, None);
+        let env = release_env(&server);
+        let env = with(&env, &[("CLAUDE_CODE_REMOTE", "true")]);
+        let stop = Some(r#"{"session_id":"abc"}"#);
+        assert_eq!(librarian_exe(&exe, h, &["usage", "hook"], &env, stop), (0, String::new(), String::new()));
+        let s = finished_run(h);
+        assert_eq!(step(&s["last_run"], "update")["detail"], format!("{VERSION} is the latest"));
+        librarian_exe(&exe, h, &["usage", "hook"], &env, stop);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(checks_of(&server), 1);
+    }
+}
