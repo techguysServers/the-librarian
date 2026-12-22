@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.1](https://github.com/techguysServers/the-librarian/compare/v1.14.0...v1.14.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* turn background updates on right after an update, stop calling another repo's plugin newer ([#40](https://github.com/techguysServers/the-librarian/issues/40)) ([12141fc](https://github.com/techguysServers/the-librarian/commit/12141fc68e72fb5d15e7948a4eeaa589dd45d15b))
+
 ## [1.14.0](https://github.com/techguysServers/the-librarian/compare/v1.13.1...v1.14.0) (2026-12-22)
 
 
