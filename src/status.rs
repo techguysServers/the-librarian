@@ -15,6 +15,7 @@ use crate::paths::{LibrarianPaths, RuleDest};
 use crate::rules;
 use crate::state::MachineState;
 use crate::sync::{RULES_BLOCK, plan_desired};
+use crate::team_skills;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -212,7 +213,8 @@ pub fn build_status_with_remote(
                         // If the lockfile moved ahead of the cached remote commit, refresh instead
                         // of falsely reporting an upstream update.
                         Some(l) if l != c => {
-                            git::is_newer_commit(&paths.source_dir(src), c, l) != Some(true)
+                            // Milestone's versions have no history to compare.
+                            !src.is_milestone() && git::is_newer_commit(&paths.source_dir(src), c, l) != Some(true)
                         }
                         _ => true,
                     }),
@@ -221,7 +223,12 @@ pub fn build_status_with_remote(
             if let Some(sha) = cached {
                 (Some(sha), None)
             } else {
-                match git::remote_head_commit(&src.repo, src.git_ref.as_deref()) {
+                let latest = if src.is_milestone() {
+                    team_skills::current_version(paths, &config.usage)
+                } else {
+                    git::remote_head_commit(&src.repo, src.git_ref.as_deref())
+                };
+                match latest {
                     Ok(sha) => {
                         state.set_remote_commit(
                             &src.name,
@@ -684,7 +691,8 @@ fn describe_plugin_differences(
         };
         let Some(locked) = lock.sources.get(&src.name) else { continue };
         let newer = match plugin_art.commit.as_deref() {
-            Some(pc) if !src.is_local() => *cache
+            // A plugin's commit is its repo's; Milestone's versions are not in that history.
+            Some(pc) if !src.is_local() && !src.is_milestone() => *cache
                 .entry((src.name.clone(), pc.to_string()))
                 .or_insert_with(|| git::is_newer_commit(&paths.source_dir(src), &locked.commit, pc)),
             _ => None,

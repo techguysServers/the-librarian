@@ -97,6 +97,8 @@ as a new skill (`librarian new skill <name>-custom --from <installed path>`) or 
 ## Other sources and Cursor
 
 - Add a repo or one skill from it: `librarian add <owner/repo|url|path> [--skill a,b] [--plugin p] [--targets claude,cursor]`.
+- The team's skills from Milestone, with no GitHub token: `librarian usage connect`, then
+  `librarian add milestone`.
 - Existing hand-made copies in one CLI: `librarian adopt <names...> [--from cursor]` takes them
   into `personal/` and installs them everywhere. Cursor `.mdc` rules: `--kind rule`.
 - Cursor has no global rules file: `librarian rules` prints the rules to paste into Cursor

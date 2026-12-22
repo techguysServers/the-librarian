@@ -133,6 +133,7 @@ librarian add anthropics/skills --name anthropic --plugin example-skills,documen
 librarian add someone/their-skills --skill one-skill,another     # only some skills from a repo
 librarian add https://gitlab.com/org/skills.git --targets cursor  # any git URL, only for Cursor
 librarian add ~/code/my-skills --local                            # a folder, read as-is (not pinned)
+librarian add milestone                                           # the skills your team's Milestone serves
 librarian remove their-skills                                     # remove a source and its installs
 ```
 
@@ -140,6 +141,10 @@ librarian remove their-skills                                     # remove a sou
   `librarian update [source]` installs it.
 - A source is a marketplace repo (`.claude-plugin/marketplace.json`, filter with `--plugin`) or a
   repo or folder with `skills/*/SKILL.md`, `commands/*.md` and `rules/*.md` (filter with `--skill`).
+- `milestone` needs no GitHub account or token: sign in once with `librarian usage connect`. Only
+  the current version is served, so a machine that never had the locked one installs the current
+  one, and there are no worktrees or commit messages for it. Items your Claude Code plugins
+  already provide are still left to them.
 - Local paths work in any form: `~/x`, `./x`, `/abs/x`, `C:\Users\me\x`, `~\x`.
 
 ## Your config on every machine
@@ -283,12 +288,13 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
 5. runs the `scripts/cloud-setup.sh` of each repo that changed, in the background (above).
 
 With limited network access, keep **Allow package managers** checked (crates.io) and add
-`app.groupmilestones.com` for usage reporting.
+`app.groupmilestones.com` for usage reporting and a `milestone` source.
 
 To report token usage and session health from cloud sessions too, get a key in Milestone (your team's Settings,
 Connected machines, **Connect a cloud environment**) and add it as `LIBRARIAN_USAGE_TOKEN` to the
 environment variables. `cloud setup` already added the Stop hook; it does nothing in a session
-without the token (see [Usage reporting](#usage-reporting-milestone)). Sessions report as host
+without the token (see [Usage reporting](#usage-reporting-milestone)). A `milestone` source needs the
+same variable, with a key that includes the team's skills. Sessions report as host
 `cloud`. In a cloud session, `librarian usage status` and `usage connect` give these steps when the
 token is missing.
 
@@ -367,7 +373,7 @@ entry, you are not reminded. With `--json` the warning is a `claude_settings` fi
 These commands never write the settings file, and the warning does not change their exit code.
 
 The hook checks local state, and once a day asks each team source for new commits (`git
-ls-remote`, cached in `state.json`; a failed check stays quiet). When the team published or
+ls-remote`, or Milestone for a `milestone` source, cached in `state.json`; a failed check stays quiet). When the team published or
 changed skills, it tells the session's agent to run `librarian update` and say in one line what
 changed, so new team skills reach everyone without anyone remembering to update.
 `LIBRARIAN_NO_UPDATE_CHECK=1` turns that off; `librarian status --warn --remote-ttl 4h` checks
@@ -417,7 +423,7 @@ librarian usage status           # is it working?
 
 | Command | What it does |
 |---|---|
-| `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you on macOS and Linux), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days |
+| `librarian usage connect [--token-stdin] [--endpoint <url>] [--name <label>] [--no-backfill] [--json]` | Gets a token: from stdin, else a device code. It prints `Open <link> to approve this machine (code ABCD-EFGH). Waiting…` on stderr and waits until you approve or deny it in Milestone, or it expires (never reads the keyboard; `--json` also prints the code and link as a JSON line first). Checks the token, saves it to `~/.local/share/librarian/usage-token` (readable only by you on macOS and Linux), adds the Stop hook to `~/.claude/settings.json` (backup first) and sends the last 30 days. The token also reads the team's skills, for a `milestone` source |
 | `librarian usage disconnect [--json]` | Deletes the token and machine files and removes only the `librarian usage hook` Stop hook |
 | `librarian usage push [--since 7d] [--session <id>] [--dry-run] [--json]` | Sends every session whose totals changed since Milestone last accepted them (full running totals, so sending twice changes nothing). `--dry-run` prints the payload and sends nothing (no token needed). Exits 1 when sending fails; failed sessions go again next time. The first push after updating to 1.11 sends the last 30 days again, with their skills; so does the first one after an update that adds or corrects the active time |
 | `librarian usage hook` | The Stop hook (installed as `librarian usage hook \|\| true`, so an older or broken `librarian` can never keep Claude from stopping): starts `usage push --since 7d` in the background and returns at once. Prints nothing and always exits 0 (bad input, no token, server down) |

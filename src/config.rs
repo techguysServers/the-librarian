@@ -155,7 +155,7 @@ fn is_true(b: &bool) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
-    /// Git URL of the source. Exactly one of `repo` or `path` is set.
+    /// Git URL of the source, or `milestone`. Exactly one of `repo` or `path` is set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
     /// Local directory (absolute, `~/...`, or relative to the config dir). Not pinned by git:
@@ -395,6 +395,9 @@ where
 /// Lockfile "commit" for local `path` sources, which are not pinned by git.
 pub const LOCAL_COMMIT: &str = "local";
 
+/// The `repo` of a source Milestone serves to signed-in machines (see `team_skills.rs`).
+pub const MILESTONE_REPO: &str = "milestone";
+
 /// Name of the built-in source holding the `librarian` skill (see `builtin.rs`). Reserved: it is
 /// never written to `librarian.toml` or `librarian.lock`.
 pub const BUILTIN_SOURCE: &str = "librarian";
@@ -402,6 +405,11 @@ pub const BUILTIN_SOURCE: &str = "librarian";
 impl SourceConfig {
     pub fn is_local(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// Served by Milestone: there is no git remote to ask.
+    pub fn is_milestone(&self) -> bool {
+        self.path.is_none() && self.repo.trim() == MILESTONE_REPO
     }
 
     /// The repo URL, or `path:<dir>` for local sources (stored in the lockfile).
@@ -572,6 +580,9 @@ impl Config {
                     "Source '{}' must set exactly one of `repo` (git URL) or `path` (local directory)",
                     src.name
                 );
+            }
+            if src.is_milestone() && src.git_ref.is_some() {
+                bail!("Source '{}': Milestone serves one version of the skills, so `ref` cannot be set", src.name);
             }
         }
         Ok(())

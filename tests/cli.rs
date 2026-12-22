@@ -820,6 +820,17 @@ mod fake {
         where
             F: Fn(&Req) -> (u16, String) + Send + 'static,
         {
+            Self::start_bytes(move |r| {
+                let (status, body) = handler(r);
+                (status, body.into_bytes())
+            })
+        }
+
+        /// Like `start`, for a body that is not text.
+        pub fn start_bytes<F>(handler: F) -> Self
+        where
+            F: Fn(&Req) -> (u16, Vec<u8>) + Send + 'static,
+        {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -855,15 +866,13 @@ mod fake {
                     let (status, resp) = handler(&req);
                     log.lock().unwrap().push(req);
                     // A 3xx answer's text is its Location.
-                    let reply = if (300..400).contains(&status) {
-                        format!("HTTP/1.1 {status} X\r\nLocation: {resp}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    let (head, resp) = if (300..400).contains(&status) {
+                        (format!("Location: {}\r\nContent-Length: 0", String::from_utf8_lossy(&resp)), Vec::new())
                     } else {
-                        format!(
-                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
-                            resp.len()
-                        )
+                        (format!("Content-Type: application/json\r\nContent-Length: {}", resp.len()), resp)
                     };
-                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\n{head}\r\nConnection: close\r\n\r\n").as_bytes());
+                    let _ = stream.write_all(&resp);
                     let _ = stream.flush();
                 }
             });
@@ -1252,6 +1261,7 @@ fn usage_connect_with_a_device_code() {
         assert!(first["device"].get("device_code").is_none(), "the secret is not printed");
         let device = server.requests.lock().unwrap().iter().find(|r| r.path == "/api/agent-usage/device").unwrap().body.clone();
         assert_eq!(json_of(&device)["name"], "librarian on box");
+        assert_eq!(json_of(&device)["scope"], "librarian", "one sign-in also reads the team's skills");
         let token_file = h.join(".local/share/librarian/usage-token");
         if outcome == "approved" {
             let last = json_of(out.lines().last().unwrap());
@@ -2082,4 +2092,137 @@ fn the_report_lists_only_unused_skills_that_logs_can_vouch_for() {
         report["skills"]["unused"].as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap()).collect();
     assert_eq!(unused, ["idle"]);
     assert!(report["skills"]["logs_from"].is_string(), "{out}");
+}
+
+/// What Milestone serves: one commit with no parent, in a git bundle, and its id.
+fn pack(repo: &Path) -> (String, Vec<u8>) {
+    let version = git(repo, &["commit-tree", "HEAD^{tree}", "-m", "Team skills"]);
+    git(repo, &["update-ref", "refs/packed/heads/main", &version]);
+    let out = repo.join(".git/packed");
+    let _ = fs::remove_dir_all(&out);
+    git(repo, &["init", "-q", "--bare", "-b", "main", out.to_str().unwrap()]);
+    git(repo, &["push", "-q", out.to_str().unwrap(), "refs/packed/heads/main:refs/heads/main"]);
+    git(&out, &["bundle", "create", "-q", "skills.bundle", "refs/heads/main"]);
+    (version, fs::read(out.join("skills.bundle")).unwrap())
+}
+
+type Served = std::sync::Arc<std::sync::Mutex<(String, Vec<u8>)>>;
+
+/// A Milestone that serves `skills` to `mlst_good`, and refuses a key that only reports usage.
+fn skills_server(skills: Served) -> fake::Server {
+    fake::Server::start_bytes(move |r| {
+        let (version, bytes) = skills.lock().unwrap().clone();
+        match (r.auth.as_str(), r.path.as_str()) {
+            ("Bearer mlst_good", "/api/librarian/skills") => (200, serde_json::json!({ "v": 1, "version": version }).to_string().into_bytes()),
+            ("Bearer mlst_good", "/api/librarian/skills/bundle") => (200, bytes),
+            ("Bearer mlst_usage", _) => (403, br#"{"error":"This token can only report usage"}"#.to_vec()),
+            _ => (401, br#"{"error":"Invalid token"}"#.to_vec()),
+        }
+    })
+}
+
+#[test]
+fn installs_the_skills_milestone_serves() {
+    let (home, repo) = (tempdir().unwrap(), tempdir().unwrap());
+    let (h, r) = (home.path(), repo.path());
+    create_marketplace(r);
+    let first = pack(r);
+    let served: Served = std::sync::Arc::new(std::sync::Mutex::new(first.clone()));
+    let server = skills_server(served.clone());
+    let run_as = |key: &str, args: &[&str]| {
+        librarian_with(h, args, &[("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", key)], None)
+    };
+    let run = |args: &[&str]| run_as(GOOD, args);
+    let requests = || server.requests.lock().unwrap().len();
+    let skill = h.join(".cursor/skills/grilling/SKILL.md");
+    let lock = h.join(".config/librarian/librarian.lock");
+
+    // Not signed in, a key that only reports usage, a revoked key: each says what to do, and
+    // nothing is written.
+    for (key, says) in [("", "not signed in to Milestone"), ("mlst_usage", "This token can only report usage"), ("mlst_old", "Invalid token")] {
+        let (code, _, err) = run_as(key, &["add", "milestone"]);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains(says) && err.contains("librarian usage connect"), "{err}");
+        assert!(!lock.exists() && !skill.exists());
+    }
+
+    let (code, out, err) = run(&["add", "milestone", "--name", "team", "--plugin", "engineering"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(fs::read_to_string(&skill).unwrap().contains("Grill the plan"));
+    assert!(fs::read_to_string(h.join(".config/librarian/librarian.toml")).unwrap().contains("repo = \"milestone\""));
+    let locked = fs::read_to_string(&lock).unwrap();
+    assert!(locked.contains(&first.0), "{locked}");
+
+    // A sync at the locked version asks Milestone nothing and leaves the lock as it was.
+    let before = requests();
+    assert_eq!(run_as("", &["sync"]).0, 0);
+    assert_eq!((requests(), fs::read_to_string(&lock).unwrap()), (before, locked));
+
+    // A new version: status sees it, diff shows it, update installs it.
+    write(&r.join("plugins/engineering/skills/grilling/SKILL.md"), "---\nname: grilling\ndescription: Grill it twice.\n---\nBody.\n");
+    commit_all(r, "change");
+    let second = pack(r);
+    *served.lock().unwrap() = second.clone();
+    let source = |out: &str| json_of(out)["sources"].as_array().unwrap().iter().find(|s| s["name"] == "team").unwrap().clone();
+    let (_, out, err) = run(&["status", "--remote", "--json"]);
+    assert_eq!((&source(&out)["upstream_outdated"], &source(&out)["remote_commit"]), (&true.into(), &second.0.as_str().into()), "{out}{err}");
+    let (code, out, err) = run(&["diff", "--patch"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Grill it twice"), "{out}");
+    assert!(fs::read_to_string(&skill).unwrap().contains("Grill the plan"), "diff installs nothing");
+    let (code, out, err) = run(&["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(fs::read_to_string(&skill).unwrap().contains("Grill it twice"));
+
+    // A cached check that disagrees with the lock (another machine moved it) is asked again.
+    *served.lock().unwrap() = first.clone();
+    run(&["status", "--remote"]);
+    *served.lock().unwrap() = second.clone();
+    let (_, out, _) = run(&["status", "--remote-ttl", "1d", "--json"]);
+    assert_eq!(source(&out)["upstream_outdated"], false, "{out}");
+
+    // Locked to a version this machine never had: Milestone only has the current one.
+    let old = "a".repeat(40);
+    fs::write(&lock, fs::read_to_string(&lock).unwrap().replace(&second.0, &old)).unwrap();
+    let (code, out, err) = run(&["sync"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(fs::read_to_string(&lock).unwrap().contains(&second.0));
+
+    let (code, _, err) = run(&["worktree", "add", "team", "x"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("comes from Milestone"), "{err}");
+}
+
+#[test]
+fn a_claude_plugin_and_the_milestone_source_live_together() {
+    let (home, repo) = (tempdir().unwrap(), tempdir().unwrap());
+    let (h, r) = (home.path(), repo.path());
+    let commit = create_marketplace(r);
+    let served: Served = std::sync::Arc::new(std::sync::Mutex::new(pack(r)));
+    let server = skills_server(served);
+    // The plugin as Claude Code installs it, from its own clone of the repo, with an older text.
+    let plugin = h.join(".claude/plugins/cache/tg/engineering/1");
+    write(&plugin.join("skills/grilling/SKILL.md"), "---\nname: grilling\ndescription: Older.\n---\nBody.\n");
+    write(
+        &h.join(".claude/plugins/installed_plugins.json"),
+        &serde_json::json!({ "version": 2, "plugins": { "engineering@tg": [
+            { "scope": "user", "installPath": plugin, "version": "1", "gitCommitSha": commit }
+        ] } }).to_string(),
+    );
+    let plugin_before = fs::read_to_string(plugin.join("skills/grilling/SKILL.md")).unwrap();
+    let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", GOOD)];
+    let (code, out, err) = librarian_with(h, &["add", "milestone", "--name", "team"], &env, None);
+    assert_eq!(code, 0, "{out}{err}");
+
+    assert!(!h.join(".claude/skills/grilling").exists(), "Claude Code already has it from the plugin");
+    assert!(h.join(".claude/skills/linear").exists(), "the plugin does not have this one");
+    assert!(h.join(".cursor/skills/grilling/SKILL.md").exists());
+    assert_eq!(fs::read_to_string(plugin.join("skills/grilling/SKILL.md")).unwrap(), plugin_before);
+
+    // The plugin's commit is not in Milestone's history: say they differ, not which is newer.
+    let (_, out, _) = librarian_with(h, &["status", "--json"], &env, None);
+    let status = json_of(&out);
+    let row = status["rows"].as_array().unwrap().iter().find(|r| r["name"] == "grilling").unwrap();
+    let detail = row["cells"]["claude"]["detail"].as_str().unwrap_or_default();
+    assert!(!detail.is_empty() && !detail.contains("newer") && !detail.contains("older"), "{row}");
 }

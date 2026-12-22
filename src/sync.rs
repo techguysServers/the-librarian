@@ -16,6 +16,7 @@ use crate::paths::{LibrarianPaths, RuleDest};
 use crate::refs::RefContext;
 use crate::rules::{self, BlockRule};
 use crate::state::{InstalledRecord, MachineState};
+use crate::team_skills;
 use crate::translate::{
     RenderedFile, render_rule_file, render_skill_dir, rendered_hash, translate_command,
 };
@@ -294,6 +295,11 @@ pub fn resolve_sources(
                 );
             }
             LOCAL_COMMIT.to_string()
+        } else if source.is_milestone() {
+            let locked = lock.sources.get(&source.name).map(|l| l.commit.as_str());
+            let locked = locked.filter(|_| !wants_update(source, lock, update_sources));
+            team_skills::resolve(paths, &config.usage, &src_dir, locked)
+                .with_context(|| format!("Failed to get source '{}' from Milestone", source.name))?
         } else {
             resolve_git_commit(source, &src_dir, lock, update_sources)?
         };
@@ -329,6 +335,14 @@ pub fn resolve_sources(
     Ok(warnings)
 }
 
+/// Move this source to its latest version, instead of the locked one?
+fn wants_update(source: &SourceConfig, lock: &Lockfile, update_sources: Option<&BTreeSet<String>>) -> bool {
+    match update_sources {
+        Some(filter) => filter.is_empty() || filter.contains(&source.name),
+        None => !lock.sources.contains_key(&source.name),
+    }
+}
+
 fn resolve_git_commit(
     source: &SourceConfig,
     repo_dir: &Path,
@@ -338,12 +352,7 @@ fn resolve_git_commit(
     let just_cloned = git::ensure_cloned(&source.repo, repo_dir)
         .with_context(|| format!("Failed to clone source '{}'", source.name))?;
 
-    let should_update = match update_sources {
-        Some(filter) => filter.is_empty() || filter.contains(&source.name),
-        None => !lock.sources.contains_key(&source.name),
-    };
-
-    if should_update {
+    if wants_update(source, lock, update_sources) {
         return (if just_cloned { Ok(()) } else { git::fetch_origin(repo_dir) })
             .and_then(|()| git::checkout_fetched(repo_dir, source.git_ref.as_deref()))
             .with_context(|| format!("Failed to update source '{}'", source.name));

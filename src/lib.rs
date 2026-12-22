@@ -29,6 +29,7 @@ pub mod state;
 pub mod stats;
 pub mod status;
 pub mod sync;
+pub mod team_skills;
 pub mod translate;
 pub mod usage;
 pub mod worktree;
