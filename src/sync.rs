@@ -16,6 +16,7 @@ use crate::paths::{LibrarianPaths, RuleDest};
 use crate::refs::RefContext;
 use crate::rules::{self, BlockRule};
 use crate::state::{InstalledRecord, MachineState};
+use crate::team_skills;
 use crate::translate::{
     RenderedFile, render_rule_file, render_skill_dir, rendered_hash, translate_command,
 };
@@ -129,9 +130,48 @@ pub struct BlockRuleSource {
 pub struct Plan<'a> {
     pub items: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'a>>,
     pub blocks: BTreeMap<Target, Vec<BlockRuleSource>>,
+    /// Items left out of a CLI because another one has their name there, and why.
+    pub skipped: BTreeMap<SkippedItem, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkippedItem {
+    pub source: String,
+    pub kind: ArtifactKind,
+    pub name: String,
+    pub rel_path: String,
+    pub plugin: Option<String>,
+    pub target: Target,
+}
+
+impl SkippedItem {
+    pub fn new(target: Target, source: &str, artifact: &LockedArtifact) -> Self {
+        Self {
+            source: source.to_string(),
+            kind: artifact.kind,
+            name: artifact.name.clone(),
+            rel_path: artifact.rel_path.clone(),
+            plugin: artifact.plugin.clone(),
+            target,
+        }
+    }
 }
 
 impl Plan<'_> {
+    /// One line per skipped item, naming the CLIs it is skipped for.
+    fn skipped_warnings(&self) -> Vec<String> {
+        let mut lines: BTreeMap<(String, &str), Vec<&str>> = BTreeMap::new();
+        for (item, reason) in &self.skipped {
+            let of = item.plugin.as_deref().unwrap_or(&item.source);
+            let what = format!("{} '{}' of '{of}'", item.kind, item.name);
+            lines.entry((what, reason)).or_default().push(item.target.as_str());
+        }
+        lines
+            .into_iter()
+            .map(|((what, reason), targets)| format!("{what} is not installed for {}: {reason}.", targets.join(", ")))
+            .collect()
+    }
+
     /// Hash of the rule sources that make up a target's block, if it has any.
     pub fn block_sources_hash(&self, target: Target) -> Option<String> {
         let rules = self.blocks.get(&target)?;
@@ -151,6 +191,7 @@ pub fn plan_desired<'a>(
 ) -> Result<Plan<'a>> {
     let mut items: BTreeMap<(Target, ArtifactKind, String), DesiredItem<'a>> = BTreeMap::new();
     let mut blocks: BTreeMap<Target, Vec<BlockRuleSource>> = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
     // Claude Code loads its native plugins itself: an item one of them already provides gets no
     // copy in ~/.claude, so it loads once. Where the plugin is not installed (Claude Code cloud,
     // where organization plugins do not load), the copy is installed.
@@ -220,6 +261,13 @@ pub fn plan_desired<'a>(
                 let key = (key_target, artifact.kind, artifact.name.clone());
                 if let Some(existing) = items.get(&key) {
                     if existing.source_name == source.name {
+                        // Two plugins of one source: the first one listed wins. (The same item twice
+                        // is `codex` and `agents` sharing a folder.)
+                        if existing.artifact.rel_path != artifact.rel_path {
+                            let winner = existing.artifact.plugin.as_deref().unwrap_or(&source.name);
+                            let reason = format!("'{winner}' has a {} with that name", artifact.kind);
+                            skipped.insert(SkippedItem::new(key_target, &source.name, artifact), reason);
+                        }
                         continue;
                     }
                     bail!(
@@ -231,27 +279,22 @@ pub fn plan_desired<'a>(
                         source.name
                     );
                 }
-                if key_target.command_is_skill()
-                    && matches!(artifact.kind, ArtifactKind::Skill | ArtifactKind::Command)
-                {
-                    let other_kind = if artifact.kind == ArtifactKind::Skill {
-                        ArtifactKind::Command
-                    } else {
-                        ArtifactKind::Skill
-                    };
-                    if let Some(existing) =
-                        items.get(&(key_target, other_kind, artifact.name.clone()))
-                    {
-                        bail!(
-                            "Name collision on {target}: {} '{}' from '{}' and {} '{}' from '{}' both install to {}.",
-                            existing.artifact.kind,
-                            artifact.name,
-                            existing.source_name,
-                            artifact.kind,
-                            artifact.name,
-                            source.name,
-                            paths.skill_install_path(key_target, &artifact.name).display()
-                        );
+                // Cursor gets commands as skills, so a skill and a command with one name would share
+                // a folder there. The skill is kept.
+                if key_target.command_is_skill() {
+                    let other = |kind| (key_target, kind, artifact.name.clone());
+                    let reason = || format!("the skill '{}' uses the same folder", artifact.name);
+                    match artifact.kind {
+                        ArtifactKind::Command if items.contains_key(&other(ArtifactKind::Skill)) => {
+                            skipped.insert(SkippedItem::new(key_target, &source.name, artifact), reason());
+                            continue;
+                        }
+                        ArtifactKind::Skill => {
+                            if let Some(c) = items.remove(&other(ArtifactKind::Command)) {
+                                skipped.insert(SkippedItem::new(key_target, c.source_name, c.artifact), reason());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 items.insert(
@@ -266,7 +309,7 @@ pub fn plan_desired<'a>(
             }
         }
     }
-    Ok(Plan { items, blocks })
+    Ok(Plan { items, blocks, skipped })
 }
 
 /// Ensure every configured source is available and locked, either at its pinned commit
@@ -298,6 +341,11 @@ pub fn resolve_sources(
             std::fs::read_dir(&src_dir)
                 .with_context(|| format!("Local source '{}' at {} cannot be read", source.name, src_dir.display()))?;
             LOCAL_COMMIT.to_string()
+        } else if source.is_milestone() {
+            let locked = lock.sources.get(&source.name).map(|l| l.commit.as_str());
+            let locked = locked.filter(|_| !wants_update(source, lock, update_sources));
+            team_skills::resolve(paths, &config.usage, &src_dir, locked)
+                .with_context(|| format!("Failed to get source '{}' from Milestone", source.name))?
         } else {
             resolve_git_commit(source, &src_dir, lock, update_sources)?
         };
@@ -333,6 +381,14 @@ pub fn resolve_sources(
     Ok(warnings)
 }
 
+/// Move this source to its latest version, instead of the locked one?
+fn wants_update(source: &SourceConfig, lock: &Lockfile, update_sources: Option<&BTreeSet<String>>) -> bool {
+    match update_sources {
+        Some(filter) => filter.is_empty() || filter.contains(&source.name),
+        None => !lock.sources.contains_key(&source.name),
+    }
+}
+
 fn resolve_git_commit(
     source: &SourceConfig,
     repo_dir: &Path,
@@ -342,12 +398,7 @@ fn resolve_git_commit(
     let just_cloned = git::ensure_cloned(&source.repo, repo_dir)
         .with_context(|| format!("Failed to clone source '{}'", source.name))?;
 
-    let should_update = match update_sources {
-        Some(filter) => filter.is_empty() || filter.contains(&source.name),
-        None => !lock.sources.contains_key(&source.name),
-    };
-
-    if should_update {
+    if wants_update(source, lock, update_sources) {
         return (if just_cloned { Ok(()) } else { git::fetch_origin(repo_dir) })
             .and_then(|()| git::checkout_fetched(repo_dir, source.git_ref.as_deref()))
             .with_context(|| format!("Failed to update source '{}'", source.name));
@@ -372,6 +423,8 @@ pub fn run_sync(
     let ctx = RefContext::from_lock(lock);
     let plan = plan_desired(paths, config, lock)?;
     let mut report = SyncReport::new(opts.dry_run);
+    report.warnings.extend(plan.skipped_warnings());
+    hand_over_folders(&plan, state);
 
     for ((target, kind, name), item) in &plan.items {
         let action = sync_one(paths, *target, *kind, name, item, &ctx, state, opts)?;
@@ -381,6 +434,24 @@ pub fn run_sync(
     prune(paths, &plan, state, opts, &mut report)?;
 
     Ok(report)
+}
+
+/// Where a skill and a command share a folder, an item that changed from one to the other keeps
+/// its record, so the copy we wrote is updated instead of looking unmanaged.
+fn hand_over_folders(plan: &Plan<'_>, state: &mut MachineState) {
+    for (target, kind, name) in plan.items.keys().filter(|(t, ..)| t.command_is_skill()) {
+        let other = match kind {
+            ArtifactKind::Skill => ArtifactKind::Command,
+            ArtifactKind::Command => ArtifactKind::Skill,
+            ArtifactKind::Rule => continue,
+        };
+        if state.get(*target, *kind, name).is_none()
+            && let Some(rec) = state.get(*target, other, name).cloned()
+        {
+            state.remove(*target, other, name);
+            state.upsert(InstalledRecord { kind: *kind, ..rec });
+        }
+    }
 }
 
 enum Payload {

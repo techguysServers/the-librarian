@@ -193,6 +193,12 @@ pub fn add_worktree(
     let (src, item) = resolve_target(paths, config, lock, target)?;
     git::validate_branch_name(branch)?;
 
+    if src.is_milestone() {
+        bail!(
+            "Source '{}' comes from Milestone, not from a git repo, so it has no worktrees; edit the skill in the repo the team keeps it in",
+            src.name
+        );
+    }
     let repo_dir = paths.source_dir(src);
     git::ensure_cloned(&src.repo, &repo_dir)?;
     git::fetch_origin(&repo_dir)?;

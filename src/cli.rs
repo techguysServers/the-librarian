@@ -155,7 +155,8 @@ pub enum Commands {
 
     /// Add a git skill/plugin repository (or a local directory) to librarian.toml, lock it, and sync
     Add {
-        /// Git URL, GitHub owner/repo shorthand (e.g. anthropics/skills), or a local path
+        /// Git URL, GitHub owner/repo shorthand (e.g. anthropics/skills), a local path, or
+        /// `milestone`: the skills your team's Milestone serves (sign in with `usage connect`)
         repo: String,
         /// Custom source name (defaults to repository name)
         #[arg(long)]
@@ -428,7 +429,8 @@ pub enum BackgroundAction {
 
 #[derive(Debug, Subcommand)]
 pub enum UsageAction {
-    /// Get a token (from stdin, else a device code approved in the browser), check it, save it,
+    /// Get a token (from stdin, else a device code approved in the browser) that reports usage and
+    /// reads the team's skills (`librarian add milestone`), check it, save it,
     /// add the Stop hook to ~/.claude/settings.json and send the last 30 days. Never reads the
     /// keyboard: the device code is printed on stderr (and with --json as a JSON line on stdout)
     /// and polled until approved, denied or expired. In Claude Code cloud

@@ -1036,7 +1036,11 @@ fn cmd_diff(paths: &LibrarianPaths, sources: Vec<String>, patch: bool, json: boo
     // Put the cached clones back on their locked commits whatever happened.
     for src in config.sources.iter().filter(|s| !s.is_local()) {
         if let Some(locked) = lock.sources.get(&src.name) {
-            git::checkout_commit(&paths.source_dir(src), &locked.commit)?;
+            let dir = paths.source_dir(src);
+            // Milestone has no older versions to fetch again.
+            if !src.is_milestone() || git::has_commit(&dir, &locked.commit) {
+                git::checkout_commit(&dir, &locked.commit)?;
+            }
         }
     }
     let warnings = resolved?;
@@ -2072,6 +2076,10 @@ fn cmd_usage_connect(
                 usage::BACKFILL_DAYS, r.accepted, r.unchanged, r.excluded
             ),
             (None, None) => println!("No backfill (--no-backfill): sessions are sent from the next turn on."),
+        }
+        let has_skills = || load_config_or_default(paths).is_ok_and(|c| c.sources.iter().any(|s| s.is_milestone()));
+        if identity.scope == "librarian" && !has_skills() {
+            println!("This machine can also install your team's skills: `librarian add milestone`.");
         }
     }
     Ok(if backfill_error.is_some() { ExitCode::from(1) } else { ExitCode::SUCCESS })

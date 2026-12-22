@@ -1,5 +1,5 @@
-//! The Milestone HTTP client: `/me`, push and the device code. The only file that knows URLs.
-//! Every request has a 10 s timeout; any HTTP status comes back as a [`Response`] (errors are
+//! The Milestone HTTP client: `/me`, push, the device code and the team's skills. The only file
+//! that knows URLs. Every request has a 10 s timeout (60 s for the skills themselves); any HTTP status comes back as a [`Response`] (errors are
 //! only for requests that got no answer).
 
 use anyhow::{Context, Result};
@@ -11,9 +11,14 @@ const PUSH: &str = "/api/agent-usage";
 const HEALTH: &str = "/api/agent-usage/health";
 const DEVICE: &str = "/api/agent-usage/device";
 const DEVICE_TOKEN: &str = "/api/agent-usage/device/token";
+const SKILLS: &str = "/api/librarian/skills";
+const SKILLS_BUNDLE: &str = "/api/librarian/skills/bundle";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// A health report runs while the session waits to start.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// The skills are a few megabytes.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// An answer from Milestone: its status and JSON body (`null` when the body is not JSON).
 #[derive(Debug, Clone)]
@@ -98,9 +103,38 @@ impl Client {
         self.read(r, "health")
     }
 
-    /// `POST /api/agent-usage/device`: start a device-code approval.
+    /// `GET /api/librarian/skills`: which version of the team's skills Milestone has.
+    pub fn skills_version(&self, token: &str) -> Result<Response> {
+        let r = self.agent.get(&self.url(SKILLS)).header("Authorization", &format!("Bearer {token}")).call();
+        self.read(r, "skills")
+    }
+
+    /// `GET /api/librarian/skills/bundle`: the skills, or the answer when it is not 200.
+    pub fn skills_bundle(&self, token: &str) -> Result<std::result::Result<Vec<u8>, Response>> {
+        let r = self
+            .agent
+            .get(&self.url(SKILLS_BUNDLE))
+            .config()
+            .timeout_global(Some(DOWNLOAD_TIMEOUT))
+            .build()
+            .header("Authorization", &format!("Bearer {token}"))
+            .call();
+        match r {
+            Ok(mut resp) if resp.status().as_u16() == 200 => resp
+                .body_mut()
+                .with_config()
+                .limit(DOWNLOAD_LIMIT)
+                .read_to_vec()
+                .map(Ok)
+                .with_context(|| format!("The skills download from Milestone at {} stopped", self.base)),
+            other => self.read(other, "skills").map(Err),
+        }
+    }
+
+    /// `POST /api/agent-usage/device`: start a device-code approval. The key reads the team's
+    /// skills too; a Milestone from before that ignores `scope`.
     pub fn device_start(&self, name: &str) -> Result<Response> {
-        let body = json!({ "v": 1, "name": name }).to_string();
+        let body = json!({ "v": 1, "name": name, "scope": "librarian" }).to_string();
         let r = self.agent.post(&self.url(DEVICE)).header("Content-Type", "application/json").send(&body);
         self.read(r, "device code")
     }

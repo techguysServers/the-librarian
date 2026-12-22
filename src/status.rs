@@ -14,7 +14,8 @@ use crate::lock::Lockfile;
 use crate::paths::{LibrarianPaths, RuleDest};
 use crate::rules;
 use crate::state::MachineState;
-use crate::sync::{RULES_BLOCK, plan_desired};
+use crate::sync::{RULES_BLOCK, SkippedItem, plan_desired};
+use crate::team_skills;
 use crate::usage::normalize_remote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -219,7 +220,8 @@ pub fn build_status_with_remote(
                         // If the lockfile moved ahead of the cached remote commit, refresh instead
                         // of falsely reporting an upstream update.
                         Some(l) if l != c => {
-                            git::is_newer_commit(&paths.source_dir(src), c, l) != Some(true)
+                            // Milestone's versions have no history to compare.
+                            !src.is_milestone() && git::is_newer_commit(&paths.source_dir(src), c, l) != Some(true)
                         }
                         _ => true,
                     }),
@@ -228,7 +230,12 @@ pub fn build_status_with_remote(
             if let Some(sha) = cached {
                 (Some(sha), None)
             } else {
-                match git::remote_head_commit(&src.repo, src.git_ref.as_deref()) {
+                let latest = if src.is_milestone() {
+                    team_skills::current_version(paths, &config.usage)
+                } else {
+                    git::remote_head_commit(&src.repo, src.git_ref.as_deref())
+                };
+                match latest {
                     Ok(sha) => {
                         state.set_remote_commit(
                             &src.name,
@@ -329,6 +336,14 @@ pub fn build_status_with_remote(
                         ),
                     };
                     cells.insert(target, cell);
+                    continue;
+                }
+
+                let reason = plan
+                    .as_ref()
+                    .and_then(|p| p.skipped.get(&SkippedItem::new(home, &src.name, artifact)));
+                if is_targeted && let Some(reason) = reason {
+                    cells.insert(target, TargetCell { detail: Some(reason.clone()), ..not_targeted() });
                     continue;
                 }
 
@@ -696,9 +711,11 @@ fn describe_plugin_differences(
         };
         let Some(locked) = lock.sources.get(&src.name) else { continue };
         // A commit this source's clone has never seen is newer only if it comes from the same repo.
+        // Milestone serves the marketplace's own skills, so a copy that differs is behind: a problem.
         let marketplace = plugin_art.plugin_id.split_once('@').and_then(|(_, m)| marketplaces.get(m));
         if let Some(repo) = marketplace
             && !src.is_local()
+            && !src.is_milestone()
             && normalize_remote(&normalize_repo_url(&src.repo)).as_ref() != Some(repo)
             && !plugin_art.commit.as_deref().is_some_and(|c| git::has_commit(&paths.source_dir(src), c))
         {
@@ -709,7 +726,8 @@ fn describe_plugin_differences(
             continue;
         }
         let newer = match plugin_art.commit.as_deref() {
-            Some(pc) if !src.is_local() => *cache
+            // A plugin's commit is its repo's; Milestone's versions are not in that history.
+            Some(pc) if !src.is_local() && !src.is_milestone() => *cache
                 .entry((src.name.clone(), pc.to_string()))
                 .or_insert_with(|| git::is_newer_commit(&paths.source_dir(src), &locked.commit, pc)),
             _ => None,

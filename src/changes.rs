@@ -29,7 +29,8 @@ pub struct ArtifactChange {
     pub from_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_version: Option<String>,
-    /// `<short sha> <subject>` of upstream commits touching this artifact.
+    /// `<short sha> <subject>` of upstream commits touching this artifact (none from Milestone,
+    /// which sends each version without its history).
     pub commits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
@@ -97,7 +98,7 @@ pub fn compare_locks(
             let mut commits = Vec::new();
             let mut patch = None;
             if let Some((from, to)) = &git_range {
-                for rel in &rel_paths {
+                for rel in rel_paths.iter().filter(|_| !source.is_milestone()) {
                     for line in git::log_subjects(&repo_dir, from, to, rel).unwrap_or_default() {
                         if !commits.contains(&line) {
                             commits.push(line);

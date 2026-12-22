@@ -33,7 +33,7 @@ personal ones included; what was typed after a command is not.
 | Privacy | Everything is sent by default; sessions with no project show as "unassigned". `[usage] exclude` keeps repos out, applied on the machine. |
 | Repo | the-librarian stays public. Milestone is built in: `https://app.groupmilestones.com`, overridable for development. |
 | On/off | Reporting is on when the machine has a token, off after `disconnect`. |
-| Tokens | `connect --token-stdin`, or a device code approved in the browser. Approval through the Milestone MCP connector comes later. Tokens made this way have scope `usage` and last 365 days. |
+| Tokens | `connect --token-stdin`, or a device code approved in the browser. Approval through the Milestone MCP connector comes later. The device code asks for scope `librarian` (usage, plus the team's skills); a pasted token may have only `usage`. They last 365 days. |
 | Hook | Stop hook `librarian usage hook`, added only when a token is present, and the reason is always printed. It never slows a turn or fails. |
 | Skills | Names and counts per session × UTC hour, from the Skill tool calls and typed `/name` lines of the transcripts. |
 | Session health | `librarian cloud session` reports each start (update, sync, GitHub token set or not). Only there: a laptop has a person looking at it. |
@@ -203,9 +203,17 @@ How one cloud session started (librarian 1.11). Sent by `librarian cloud session
 One row per (user, session_id): a later report (a resumed or compacted session) replaces the
 earlier one. 200: `{ "v": 1 }`. Errors as for the push (400, 401, 413, 422, 426).
 
+### The team's skills
+
+For a `repo = "milestone"` source (SPEC.md, Sources). Only a `librarian` token opens these; a
+`usage` one gets 403.
+- `GET /api/librarian/skills`: `{ "v": 1, "version": "<40-char commit id>" }`.
+- `GET /api/librarian/skills/bundle`: a git bundle whose `main` is that commit, which has no parent.
+
 ### Device code
 
-`POST /api/agent-usage/device` (no auth), body `{"v": 1, "name": "librarian on nichitas-mbp"}`:
+`POST /api/agent-usage/device` (no auth), body
+`{"v": 1, "name": "librarian on nichitas-mbp", "scope": "librarian"}` (`scope`: `usage`, the default, or `librarian`):
 ```json
 {
   "device_code": "<43-char base64url secret>",
@@ -226,7 +234,7 @@ earlier one. 200: `{ "v": 1 }`. Errors as for the push (400, 401, 413, 422, 426)
 - `{"status": "approved", "token": "mlst_…"}`: returned **once**; later calls get `expired`
 
 `/connect` (Milestone page, signed in): shows the code from `?code=` or a field to type it, the
-`name`, and Approve / Deny. Approve creates a `usage`-scope token for the signed-in user in their
+`name`, and Approve / Deny. Approve creates a token of the asked scope for the signed-in user in their
 active team (a team picker if they have several), named after `name`, expiring in 365 days.
 
 ## Librarian side
@@ -373,7 +381,7 @@ Claude Code is in use (`~/.claude` exists), and runs no other usage check.
 - `src/usage/claude.rs`: Claude transcript reader
 - `src/usage/active.rs`: active time from the transcripts' timestamps
 - `src/usage/health.rs`: session health report
-- `src/usage/milestone.rs`: HTTP client (`/me`, push, health, device code); the only file that knows URLs
+- `src/usage/milestone.rs`: HTTP client (`/me`, push, health, device code, skills); the only file that knows URLs
 - `src/usage/state.rs`: `usage-state.json`, token and machine files
 - Command handlers in `main.rs`, flags in `cli.rs`, checks in `doctor.rs`, hook in
   `claude_settings.rs`. HTTP: `ureq` with rustls (must build for the musl targets in
@@ -390,7 +398,7 @@ Tests never contact the real Milestone: they use a fake HTTP server on `127.0.0.
 
 ### Tokens
 
-- `api_tokens.scope text not null default 'full' check (scope in ('full','usage'))`.
+- `api_tokens.scope text not null default 'full' check (scope in ('full','usage','librarian'))`.
 - `withApiToken`: a `usage` token gets 403 `{"error": "This token can only report usage"}` on every
   route except `/api/agent-usage`, `/api/agent-usage/health` and `/api/agent-usage/me`. `full` tokens work on those too.
 - Settings → API tokens shows each token's scope.
