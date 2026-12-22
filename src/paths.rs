@@ -166,6 +166,14 @@ impl LibrarianPaths {
             .join("installed_plugins.json")
     }
 
+    /// Where Claude Code records the repo of each marketplace it installs plugins from.
+    pub fn claude_known_marketplaces_file(&self) -> PathBuf {
+        self.home_dir
+            .join(".claude")
+            .join("plugins")
+            .join("known_marketplaces.json")
+    }
+
     pub fn target_skills_dir(&self, target: Target) -> PathBuf {
         match target {
             Target::Claude => self.home_dir.join(".claude").join("skills"),

@@ -2190,6 +2190,33 @@ mod background {
         assert!(file.exists());
     }
 
+    /// `self-update` ends with the new binary's `sync`: no session start needed after an update.
+    #[test]
+    fn a_sync_turns_it_on_once_and_never_after_off() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let exe = installed_copy(h);
+        assert_eq!(librarian_exe(&exe, h, &["init"], &[("CI", "")], None).0, 0);
+        let (ctl, _) = fake_ctl(h);
+        let env = [("LIBRARIAN_SERVICE_CTL", ctl.as_str()), ("CI", "")];
+        let (_, out, _) = librarian_exe(&exe, h, &["background", "status"], &env, None);
+        assert!(out.contains("not turned on yet"), "{out}");
+        let (_, _, err) = librarian_exe(&exe, h, &["sync", "--dry-run"], &env, None);
+        assert!(!err.contains("background"), "{err}");
+        assert_eq!(state(h)["mode"], serde_json::Value::Null);
+
+        let (code, out, err) = librarian_exe(&exe, h, &["sync", "--json"], &env, None);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("stdout stays JSON");
+        assert!(err.contains("now keeps itself and your skills up to date in the background"), "{err}");
+        assert_eq!(state(h)["mode"], "on");
+
+        assert_eq!(librarian_exe(&exe, h, &["background", "off"], &env, None).0, 0);
+        let (_, _, err) = librarian_exe(&exe, h, &["sync"], &env, None);
+        assert!(!err.contains("background"), "{err}");
+        assert_eq!(state(h)["mode"], "off");
+    }
+
     #[test]
     fn a_run_brings_in_the_config_and_the_teams_skills() {
         let home = tempdir().unwrap();

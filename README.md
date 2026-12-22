@@ -90,8 +90,8 @@ librarian background run      # do one run now
 librarian background off      # stop, and stay off until `librarian background on`
 ```
 
-On a machine set up before this existed, the SessionStart hook turns it on once and says so. It is
-never turned on by itself in CI, with `LIBRARIAN_HOME` set, or after `off` or `init
+On a machine set up before this existed, the next `librarian sync` turns it on once and says so, and
+`self-update` runs one. The SessionStart hook does it too. It is never turned on by itself in CI, with `LIBRARIAN_HOME` set, or after `off` or `init
 --no-background`. The hook also puts a missing service back, and starts a run when the service has
 not for an hour. A run that fails is tried again 30 minutes later; when every run has failed for a
 day, the hook tells your agent why, and `librarian doctor` does too. The log is
@@ -341,7 +341,7 @@ token is missing.
 
 | Command | What it tells you |
 |---|---|
-| `librarian status [--all] [--remote \| --remote-ttl 4h]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile. `--remote-ttl` reuses a cached upstream check from `state.json` until it expires |
+| `librarian status [--all] [--remote \| --remote-ttl 4h]` | Matrix of every skill, command and rule per CLI: `ok`, `outdated`, `drifted`, `missing`, `conflict`, `plugin`/`plugin!`, `dup!`, `manual`. `plugin!` says whether Claude's native plugin is `newer` (run `librarian update`) or `older` (update it in Claude Code) than your lockfile, or `from <repo>` when it comes from another repo than your source (nothing to run: each follows its own). `--remote-ttl` reuses a cached upstream check from `state.json` until it expires |
 | `librarian status --check [--quiet]` | Same, but exits 1 when something needs attention (for scripts and CI) |
 | `librarian status --warn [--remote-ttl 4h]` | One line when something needs attention, nothing otherwise, always exits 0 (for hooks). A newer librarian release gets its own line first, telling the agent to run `librarian self-update`; team sources with new or changed skills (checked once a day) get the next, telling it to run `librarian update` |
 | `librarian worktree add <source\|item> <branch>` | Create a writable git worktree from any git source (or a skill/command/rule in it) without disturbing the pinned cache. Also `worktree list` and `worktree remove` |

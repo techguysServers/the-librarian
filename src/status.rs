@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::claude_plugins::ClaudePluginIndex;
-use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, Target};
+use crate::claude_plugins::{ClaudePluginIndex, marketplace_repos};
+use crate::config::{ArtifactKind, Config, LOCAL_COMMIT, Target, normalize_repo_url};
 use crate::frontmatter::parse_markdown;
 use crate::git;
 use crate::hash::{hash_bytes, hash_path, short_hash};
@@ -15,6 +15,7 @@ use crate::paths::{LibrarianPaths, RuleDest};
 use crate::rules;
 use crate::state::MachineState;
 use crate::sync::{RULES_BLOCK, plan_desired};
+use crate::usage::normalize_remote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -71,6 +72,10 @@ pub struct ArtifactRow {
     /// When Claude's native plugin differs from the lock: is the plugin the newer side?
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_newer: Option<bool>,
+    /// The repo Claude's native plugin comes from (`owner/name`), when it is not this row's source:
+    /// neither side is ahead of the other, and no librarian command brings them level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +117,8 @@ impl StatusReport {
                     CellState::Outdated => "outdated (run `librarian sync`)",
                     CellState::Conflict => "blocked by an unmanaged copy (`librarian adopt` or `sync --force`)",
                     CellState::Duplicate => "loaded twice (native plugin and a local copy)",
+                    // Two repos, each up to date with its own: nothing to act on.
+                    CellState::PluginDiff if row.plugin_repo.is_some() => continue,
                     CellState::PluginDiff => match row.plugin_newer {
                         Some(true) => "Claude's native plugin is newer than librarian.lock (run `librarian update`)",
                         Some(false) => "Claude's native plugin is older than librarian.lock (update it in Claude Code with /plugin)",
@@ -350,6 +357,7 @@ pub fn build_status_with_remote(
                     .then(|| short_hash(&locked_src.commit).to_string()),
                 cells,
                 plugin_newer: None,
+                plugin_repo: None,
             });
         }
     }
@@ -417,6 +425,7 @@ pub fn build_status_with_remote(
             commit: plugin_art.commit.as_deref().map(|c| short_hash(c).to_string()),
             cells,
             plugin_newer: None,
+            plugin_repo: None,
         });
     }
 
@@ -524,6 +533,7 @@ pub fn build_status_with_remote(
                 commit: None,
                 cells,
                 plugin_newer: None,
+                plugin_repo: None,
             });
         }
     }
@@ -664,6 +674,7 @@ fn inspect_cell(
 /// For each Claude `plugin!` cell, work out which side is newer from the source's git history and
 /// say it in plain words: "newer: 0.10.2 vs 0.10.1", "older: 0.20.0 vs 0.21.0",
 /// "newer: 0.21.0, content differs" (same version number, different text).
+/// A plugin from another repo than the source has no side: "from acme/other".
 fn describe_plugin_differences(
     paths: &LibrarianPaths,
     config: &Config,
@@ -672,6 +683,7 @@ fn describe_plugin_differences(
     rows: &mut [ArtifactRow],
 ) {
     let mut cache: BTreeMap<(String, String), Option<bool>> = BTreeMap::new();
+    let marketplaces = marketplace_repos(&paths.claude_known_marketplaces_file());
     for row in rows.iter_mut() {
         if row.cells.get(&Target::Claude).map(|c| c.state) != Some(CellState::PluginDiff) {
             continue;
@@ -683,6 +695,19 @@ fn describe_plugin_differences(
             continue;
         };
         let Some(locked) = lock.sources.get(&src.name) else { continue };
+        // A commit this source's clone has never seen is newer only if it comes from the same repo.
+        let marketplace = plugin_art.plugin_id.split_once('@').and_then(|(_, m)| marketplaces.get(m));
+        if let Some(repo) = marketplace
+            && !src.is_local()
+            && normalize_remote(&normalize_repo_url(&src.repo)).as_ref() != Some(repo)
+            && !plugin_art.commit.as_deref().is_some_and(|c| git::has_commit(&paths.source_dir(src), c))
+        {
+            if let Some(cell) = row.cells.get_mut(&Target::Claude) {
+                cell.detail = Some(format!("from {repo}"));
+            }
+            row.plugin_repo = Some(repo.clone());
+            continue;
+        }
         let newer = match plugin_art.commit.as_deref() {
             Some(pc) if !src.is_local() => *cache
                 .entry((src.name.clone(), pc.to_string()))

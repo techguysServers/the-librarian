@@ -512,7 +512,14 @@ pub fn turn_on_first_time(paths: &LibrarianPaths) -> Option<Result<TurnedOn>> {
 pub fn from_session_start(paths: &LibrarianPaths) -> Option<String> {
     let state = State::load(paths);
     if may_turn_on(paths, &state) {
-        let on = turn_on(paths, false).ok()?;
+        let on = match turn_on(paths, false) {
+            Ok(on) => on,
+            Err(e) => {
+                return Some(format!(
+                    "librarian: background updates could not be turned on ({e:#}). Run `librarian background on`, fix what it reports and tell the user in one line."
+                ));
+            }
+        };
         start_if_due(paths);
         return Some(format!(
             "librarian: now keeps itself and your skills up to date in the background ({}). Tell the user in one line, and that `librarian background off` turns it off.",
