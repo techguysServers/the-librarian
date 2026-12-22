@@ -82,13 +82,19 @@ impl MachineState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
         let body =
             serde_json::to_string_pretty(self).context("Failed to serialize state.json")?;
-        fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))?;
-        Ok(())
+        // Atomic: `status` in a hook may read it while a background run writes it.
+        crate::usage::state::write_atomic(path, &body)
+    }
+
+    /// Save only the cached checks, onto the file as it is now: a command that changes no
+    /// installs (`status`) must not put back the records it read before a sync that ran meanwhile.
+    pub fn save_checks(&self, path: &Path) -> Result<()> {
+        let mut now = Self::load_or_default(path)?;
+        now.remote_cache = self.remote_cache.clone();
+        now.release_check = self.release_check.clone();
+        now.save(path)
     }
 
     pub fn get(&self, target: Target, kind: ArtifactKind, name: &str) -> Option<&InstalledRecord> {

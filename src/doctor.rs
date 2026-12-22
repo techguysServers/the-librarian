@@ -470,6 +470,19 @@ pub fn run_doctor(
         }
     }
 
+    // Background updates. Off is a choice, so it is no finding.
+    let background = crate::background::State::load(paths);
+    if background.is_on() {
+        if !crate::background::installed(paths, &background) {
+            out.push(Severity::Warn, "background.not-installed", "background", None,
+                "background updates are on, but the service is missing or starts another librarian", Some("`librarian background on`".into()));
+        }
+        if let Some(trouble) = background.trouble(chrono::Utc::now()) {
+            out.push(Severity::Warn, "background.failing", "background", None, format!("background updates are {trouble}"),
+                Some("`librarian background run` shows each step".into()));
+        }
+    }
+
     // Usage reporting
     match crate::usage::state::find_token(paths) {
         None => {

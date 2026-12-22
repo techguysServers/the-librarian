@@ -859,6 +859,56 @@ pub fn print_usage_show(report: &crate::usage::ShowReport) {
     println!("{}", note.dimmed());
 }
 
+/// One line for a background run: `2 change(s)`, with what was left alone.
+pub fn sync_summary(report: &SyncReport) -> String {
+    let changed = [SyncActionKind::Installed, SyncActionKind::Updated, SyncActionKind::Pruned].iter().map(|k| report.count(k.clone())).sum::<usize>();
+    let mut line = if changed == 0 { "up to date".to_string() } else { format!("{changed} change(s)") };
+    if report.skipped() > 0 {
+        line.push_str(&format!(", {} edited or unmanaged copy(ies) left alone (`librarian doctor`)", report.skipped()));
+    }
+    line
+}
+
+pub fn print_background_run(run: &crate::background::Run) {
+    use crate::background::StepStatus;
+    println!("{} librarian {}", run.at.format("%Y-%m-%dT%H:%M:%SZ"), run.version);
+    for s in &run.steps {
+        let status = match s.status {
+            StepStatus::Ok => "ok".green(),
+            StepStatus::Skipped => "skipped".dimmed(),
+            StepStatus::Failed => "failed".red(),
+        };
+        println!("  {}: {status}, {}", s.name, s.detail);
+    }
+}
+
+pub fn print_background(state: &crate::background::State, installed: bool, trouble: Option<&str>, log: &std::path::Path) {
+    if !state.is_on() {
+        println!("Background: off (`librarian background on` turns it on)");
+        return;
+    }
+    if let Some(service) = state.service {
+        println!("Background: {}, started by {}", "on".green().bold(), service.describe());
+    }
+    if !installed {
+        println!("{} the service is missing or starts another librarian: run `librarian background on`", "warn:".yellow().bold());
+    }
+    if let Some(t) = trouble {
+        println!("{} {t}", "warn:".yellow().bold());
+    }
+    if let Some(u) = &state.last_update {
+        println!("Last update: {} -> {}, {}", u.from, u.to, u.at.format("%Y-%m-%d %H:%M UTC"));
+    }
+    match &state.last_run {
+        Some(run) => {
+            print!("Last run: ");
+            print_background_run(run);
+        }
+        None => println!("No run has finished yet."),
+    }
+    println!("Log: {}", log.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

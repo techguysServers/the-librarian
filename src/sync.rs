@@ -293,6 +293,10 @@ pub fn resolve_sources(
                     src_dir.display()
                 );
             }
+            // A folder that is there but cannot be listed (macOS guards ~/Documents) must not
+            // read as an empty source, whose installed copies would be removed.
+            std::fs::read_dir(&src_dir)
+                .with_context(|| format!("Local source '{}' at {} cannot be read", source.name, src_dir.display()))?;
             LOCAL_COMMIT.to_string()
         } else {
             resolve_git_commit(source, &src_dir, lock, update_sources)?

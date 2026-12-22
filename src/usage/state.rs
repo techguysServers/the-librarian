@@ -99,7 +99,7 @@ fn write_private(file: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Write `text` atomically (temp file, then rename).
-fn write_atomic(file: &Path, text: &str) -> Result<()> {
+pub fn write_atomic(file: &Path, text: &str) -> Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
     }
