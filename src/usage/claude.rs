@@ -79,6 +79,15 @@ struct Line {
     message: Option<Message>,
     #[serde(rename = "mcpMeta", default, deserialize_with = "lenient")]
     mcp_meta: Option<McpMeta>,
+    #[serde(rename = "permissionDecision", default, deserialize_with = "lenient")]
+    permission: Option<Permission>,
+}
+
+/// Who allowed or refused the tool of a result: `source` is `user_temporary`, `user_permanent` or
+/// `user_reject` when a person did.
+#[derive(Deserialize)]
+struct Permission {
+    source: Option<String>,
 }
 
 /// What an MCP tool's result says about itself: `_meta["claude/endTurn"]` ends the turn there,
@@ -96,9 +105,9 @@ struct ResultMeta {
 }
 
 /// A value of another shape reads as none: it must not cost the whole line.
-fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<McpMeta>, D::Error> {
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
-    Ok(McpMeta::deserialize(value).ok())
+    Ok(T::deserialize(value).ok())
 }
 
 #[derive(Deserialize)]
@@ -258,7 +267,7 @@ fn event(line: &Line, at: DateTime<Utc>) -> Event {
             Some(reason) => matches!(reason, "tool_use" | "pause_turn"),
             None => has("tool_use"),
         };
-        return Event { at, agent: true, working: working && !asks, result: false, request: line.request_id.clone() };
+        return Event { at, agent: true, working: working && !asks, result: false, asked: false, request: line.request_id.clone() };
     }
     let starts = |prefix: &str| match content {
         Some(Content::Text(s)) => s.trim_start().starts_with(prefix),
@@ -273,6 +282,7 @@ fn event(line: &Line, at: DateTime<Utc>) -> Event {
         // The output of a local command such as `/model` starts no work.
         working: !interrupted && !ends_turn && !starts("<local-command-"),
         result,
+        asked: line.permission.as_ref().and_then(|p| p.source.as_deref()).is_some_and(|s| s.starts_with("user")),
         request: None,
     }
 }
@@ -383,6 +393,18 @@ mod tests {
         assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"x"}]}}"#), (true, false));
         assert_eq!(ev(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#), (true, true));
         assert_eq!(ev(r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion"}]}}"#), (true, false));
+    }
+
+    #[test]
+    fn a_result_says_whether_a_person_was_asked() {
+        let asked = |permission: &str| {
+            let line = format!(r#"{{"type":"user","permissionDecision":{permission},"message":{{"content":[{{"type":"tool_result"}}]}}}}"#);
+            event(&serde_json::from_str::<Line>(&line).unwrap(), Utc::now()).asked
+        };
+        assert!(asked(r#"{"decision":"accept","source":"user_temporary"}"#));
+        assert!(asked(r#"{"decision":"reject","source":"user_reject"}"#));
+        assert!(!asked(r#"{"decision":"accept","source":"config","reasonType":"rule"}"#));
+        assert!(!asked("3"));
     }
 
     #[test]

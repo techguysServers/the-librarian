@@ -240,8 +240,8 @@ fn system_host_name() -> String {
 }
 
 /// What this librarian sends. Raised when a push gains or corrects something Milestone should also
-/// get for sessions it already accepted: 1 added the skills used, 2 the active time, 3 took the
-/// wait after a turn that ends on a tool result out of it.
+/// get for sessions it already accepted: 1 added the skills used, 2 the active time, 3 took
+/// waits out of it.
 pub const FORMAT: u32 = 3;
 
 /// `usage-state.json`: what was pushed and accepted, per session.
