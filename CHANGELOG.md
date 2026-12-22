@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.16.0](https://github.com/techguysServers/the-librarian/compare/v1.15.0...v1.16.0) (2026-12-22)
+
+
+### Features
+
+* set up a cloud environment without a config repo ([#43](https://github.com/techguysServers/the-librarian/issues/43)) ([daf9aeb](https://github.com/techguysServers/the-librarian/commit/daf9aebfd2f6f2fea10bc6f9b506ffaf69c424b1))
+
 ## [1.15.0](https://github.com/techguysServers/the-librarian/compare/v1.14.1...v1.15.0) (2026-12-22)
 
 
