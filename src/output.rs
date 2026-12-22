@@ -884,7 +884,16 @@ pub fn print_background_run(run: &crate::background::Run) {
 
 pub fn print_background(state: &crate::background::State, installed: bool, trouble: Option<&str>, log: &std::path::Path) {
     if !state.is_on() {
-        println!("Background: off (`librarian background on` turns it on)");
+        println!(
+            "Background: {}",
+            if crate::usage::state::is_remote() {
+                "no service in Claude Code cloud; its hooks keep librarian current"
+            } else if state.mode.is_none() {
+                "not turned on yet (the next `librarian sync` or Claude Code session does, or `librarian background on` now)"
+            } else {
+                "off (`librarian background on` turns it on)"
+            }
+        );
         return;
     }
     if let Some(service) = state.service {

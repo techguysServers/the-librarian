@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::ArtifactKind;
+use crate::config::{ArtifactKind, normalize_repo_url};
 use crate::frontmatter::parse_markdown;
 use crate::hash::{hash_dir, hash_file};
+use crate::usage::normalize_remote;
 
 #[derive(Debug, Clone)]
 pub struct ClaudePluginArtifact {
@@ -161,5 +162,53 @@ impl ClaudePluginIndex {
     ) -> Option<&ClaudePluginArtifact> {
         self.get(kind, name)
             .filter(|a| a.plugin_id.split('@').next() == Some(plugin))
+    }
+}
+
+/// The repo behind each marketplace Claude Code knows, as `owner/name`. Marketplaces added from a
+/// folder or a plain URL have none.
+pub fn marketplace_repos(known_marketplaces_json: &Path) -> BTreeMap<String, String> {
+    let Some(serde_json::Value::Object(known)) =
+        fs::read_to_string(known_marketplaces_json).ok().and_then(|raw| serde_json::from_str(&raw).ok())
+    else {
+        return BTreeMap::new();
+    };
+    known
+        .iter()
+        .filter_map(|(name, entry)| {
+            let source = &entry["source"];
+            let repo = match source["source"].as_str()? {
+                "github" => source["repo"].as_str()?,
+                "git" => source["url"].as_str()?,
+                _ => return None,
+            };
+            Some((name.clone(), normalize_remote(&normalize_repo_url(repo))?))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_repo_of_each_marketplace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_marketplaces.json");
+        assert!(marketplace_repos(&file).is_empty(), "no file");
+        fs::write(
+            &file,
+            r#"{
+              "a": { "source": { "source": "github", "repo": "Acme/Skills" }, "installLocation": "/x" },
+              "b": { "source": { "source": "git", "url": "git@github.com:acme/tools.git" } },
+              "c": { "source": { "source": "directory", "path": "/somewhere/else" } },
+              "d": {}
+            }"#,
+        )
+        .unwrap();
+        let repos = marketplace_repos(&file);
+        assert_eq!(repos.len(), 2, "{repos:?}");
+        assert_eq!(repos["a"], "acme/skills");
+        assert_eq!(repos["b"], "acme/tools");
     }
 }

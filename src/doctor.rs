@@ -376,6 +376,12 @@ pub fn run_doctor(
                     Some(format!("`librarian adopt {} --from {target}` keeps yours; `librarian sync --force` replaces it", row.name))),
                 CellState::PluginDiff => {
                     let detail = cell.detail.clone().unwrap_or_default();
+                    if let Some(repo) = &row.plugin_repo {
+                        out.push(Severity::Info, "claude.plugin-other-repo", subject, Some(*target),
+                            format!("Claude Code has this from {repo}, the other CLIs from source '{}'; the two differ", row.source),
+                            Some(format!("nothing to run: each follows its own repo. To have one version everywhere, point source '{}' in librarian.toml and Claude Code's marketplace at the same repo", row.source)));
+                        continue;
+                    }
                     match row.plugin_newer {
                         Some(true) => ("claude.plugin-newer",
                             format!("Claude Code already updated its plugin ({detail}); the other CLIs still have the locked version"),
