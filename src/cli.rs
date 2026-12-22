@@ -75,7 +75,9 @@ pub enum Commands {
     ///
     /// When Claude Code is in use and its settings block librarian or were never set up for it,
     /// also prints one `warn:` line pointing at `librarian claude-settings --apply`
-    /// (`claude_settings` in --json). Never changes those settings
+    /// (`claude_settings` in --json). Never changes those settings.
+    ///
+    /// Turns background updates on when that was never decided (see `librarian background`)
     Sync {
         /// Preview changes without writing files
         #[arg(short = 'n', long)]
@@ -370,8 +372,8 @@ pub enum Commands {
 
     /// Librarian in the background: a short job at login and every 30 minutes (launchd on macOS, a
     /// systemd user timer on Linux, the Claude Code hooks elsewhere) that updates librarian, pulls
-    /// your config, installs the latest skills, puts missing hooks back and sends usage. `init`
-    /// and the SessionStart hook turn it on once; after `off` it stays off
+    /// your config, installs the latest skills, puts missing hooks back and sends usage. `init`,
+    /// `sync` and the SessionStart hook turn it on once; after `off` it stays off
     Background {
         #[command(subcommand)]
         action: BackgroundAction,

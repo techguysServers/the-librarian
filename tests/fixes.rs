@@ -277,6 +277,35 @@ fn plugin_differences_say_which_side_is_newer() {
     assert_eq!(row.cells[&Target::Claude].detail.as_deref(), Some("older: 1.0.0 vs 1.1.0"));
 }
 
+/// The team's plugin moved to another repo while the source still points at the old one: "run
+/// `librarian update`" could never bring them level.
+#[test]
+fn a_plugin_from_another_repo_is_not_called_newer() {
+    let repo = tempdir().unwrap();
+    create_marketplace(repo.path());
+    let home = tempdir().unwrap();
+    let paths = LibrarianPaths::with_home(home.path());
+    let config = config_for(&repo.path().to_string_lossy(), vec![Target::Cursor]);
+    let mut lock = Lockfile::default();
+    resolve_sources(&paths, &config, &mut lock, None).unwrap();
+    fake_claude_plugin(home.path(), &"a1".repeat(20), "---\nname: grilling\ndescription: Grill.\nmetadata:\n  version: 1.1.0\n---\nv2\n");
+    write(
+        &home.path().join(".claude/plugins/known_marketplaces.json"),
+        r#"{ "tg": { "source": { "source": "github", "repo": "Acme/Monorepo" } } }"#,
+    );
+
+    let st = build_status(&paths, &config, &lock, &MachineState::default(), false, false).unwrap();
+    let row = st.rows.iter().find(|r| r.name == "grilling").unwrap();
+    assert_eq!(row.plugin_newer, None);
+    assert_eq!(row.plugin_repo.as_deref(), Some("acme/monorepo"));
+    assert_eq!(row.cells[&Target::Claude].detail.as_deref(), Some("from acme/monorepo"));
+    assert!(!st.problems().iter().any(|p| p.contains("grilling") && p.contains("plugin")), "{:?}", st.problems());
+
+    let report = the_librarian::doctor::run_doctor(&paths, &config, &lock, &MachineState::default(), false).unwrap();
+    let finding = report.findings.iter().find(|f| f.code == "claude.plugin-other-repo").expect("doctor says where it comes from");
+    assert!(!finding.hint.as_deref().unwrap_or_default().contains("librarian update"));
+}
+
 #[test]
 fn cursor_commands_install_as_manual_skills_and_migrate_legacy_commands() {
     use the_librarian::doctor::run_doctor;

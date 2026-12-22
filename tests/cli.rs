@@ -2219,6 +2219,10 @@ fn a_claude_plugin_and_the_milestone_source_live_together() {
             { "scope": "user", "installPath": plugin, "version": "1", "gitCommitSha": commit }
         ] } }).to_string(),
     );
+    write(
+        &h.join(".claude/plugins/known_marketplaces.json"),
+        r#"{ "tg": { "source": { "source": "github", "repo": "acme/skills" } } }"#,
+    );
     let plugin_before = fs::read_to_string(plugin.join("skills/grilling/SKILL.md")).unwrap();
     let env = [("LIBRARIAN_MILESTONE_URL", server.url.as_str()), ("LIBRARIAN_USAGE_TOKEN", GOOD)];
     let (code, out, err) = librarian_with(h, &["add", "milestone", "--name", "team"], &env, None);
@@ -2235,6 +2239,9 @@ fn a_claude_plugin_and_the_milestone_source_live_together() {
     let row = status["rows"].as_array().unwrap().iter().find(|r| r["name"] == "grilling").unwrap();
     let detail = row["cells"]["claude"]["detail"].as_str().unwrap_or_default();
     assert!(!detail.is_empty() && !detail.contains("newer") && !detail.contains("older"), "{row}");
+    // Both hold the same team's skills, so one is behind: not two repos that each go their own way.
+    assert!(!detail.contains("acme/skills"), "{row}");
+    assert_eq!(librarian_with(h, &["status", "--check"], &env, None).0, 1);
 }
 
 #[test]
@@ -2376,6 +2383,33 @@ mod background {
         let (_, out, _) = librarian_exe(&exe, h, &["status", "--warn"], &env, None);
         assert_eq!(out, "", "nothing to tell anyone");
         assert!(file.exists());
+    }
+
+    /// `self-update` ends with the new binary's `sync`: no session start needed after an update.
+    #[test]
+    fn a_sync_turns_it_on_once_and_never_after_off() {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let exe = installed_copy(h);
+        assert_eq!(librarian_exe(&exe, h, &["init"], &[("CI", "")], None).0, 0);
+        let (ctl, _) = fake_ctl(h);
+        let env = [("LIBRARIAN_SERVICE_CTL", ctl.as_str()), ("CI", "")];
+        let (_, out, _) = librarian_exe(&exe, h, &["background", "status"], &env, None);
+        assert!(out.contains("not turned on yet"), "{out}");
+        let (_, _, err) = librarian_exe(&exe, h, &["sync", "--dry-run"], &env, None);
+        assert!(!err.contains("background"), "{err}");
+        assert_eq!(state(h)["mode"], serde_json::Value::Null);
+
+        let (code, out, err) = librarian_exe(&exe, h, &["sync", "--json"], &env, None);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("stdout stays JSON");
+        assert!(err.contains("now keeps itself and your skills up to date in the background"), "{err}");
+        assert_eq!(state(h)["mode"], "on");
+
+        assert_eq!(librarian_exe(&exe, h, &["background", "off"], &env, None).0, 0);
+        let (_, _, err) = librarian_exe(&exe, h, &["sync"], &env, None);
+        assert!(!err.contains("background"), "{err}");
+        assert_eq!(state(h)["mode"], "off");
     }
 
     #[test]

@@ -77,6 +77,8 @@ fn run() -> Result<ExitCode> {
     );
     let changes = if changes { background::lock_changes(&paths)? } else { None };
 
+    let turn_on_after = matches!(cli.command, Commands::Sync { dry_run: false, .. });
+
     let result = match cli.command {
         Commands::Init { force, remote, no_git, no_background } => {
             cmd_init(&paths, force, remote.as_deref(), no_git).inspect(|_| start_background(&paths, no_background))
@@ -142,6 +144,9 @@ fn run() -> Result<ExitCode> {
         Commands::Usage { action } => cmd_usage(&paths, action),
     };
     drop(changes);
+    if turn_on_after {
+        start_background_after_sync(&paths);
+    }
     if notify {
         warn_if_outdated(&paths);
     }
@@ -472,6 +477,20 @@ fn start_background(paths: &LibrarianPaths, no_background: bool) {
             on.service.describe()
         ),
         Some(Err(e)) => eprintln!("{} not running in the background: {e:#}", "warn:".yellow().bold()),
+    }
+}
+
+/// The end of `sync`, which `self-update` runs with the new binary: a machine set up before
+/// background updates existed gets them right after the update, not at some later session, and even
+/// without the SessionStart hook. On stderr, since stdout may be JSON.
+fn start_background_after_sync(paths: &LibrarianPaths) {
+    match background::turn_on_first_time(paths) {
+        None => {}
+        Some(Ok(on)) => eprintln!(
+            "librarian: now keeps itself and your skills up to date in the background ({}). `librarian background off` turns it off.",
+            on.service.describe()
+        ),
+        Some(Err(e)) => eprintln!("{} background updates could not be turned on: {e:#}", "warn:".yellow().bold()),
     }
 }
 
