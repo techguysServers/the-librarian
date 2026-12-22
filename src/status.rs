@@ -14,7 +14,7 @@ use crate::lock::Lockfile;
 use crate::paths::{LibrarianPaths, RuleDest};
 use crate::rules;
 use crate::state::MachineState;
-use crate::sync::{RULES_BLOCK, plan_desired};
+use crate::sync::{RULES_BLOCK, SkippedItem, plan_desired};
 use crate::team_skills;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -329,6 +329,14 @@ pub fn build_status_with_remote(
                         ),
                     };
                     cells.insert(target, cell);
+                    continue;
+                }
+
+                let reason = plan
+                    .as_ref()
+                    .and_then(|p| p.skipped.get(&SkippedItem::new(home, &src.name, artifact)));
+                if is_targeted && let Some(reason) = reason {
+                    cells.insert(target, TargetCell { detail: Some(reason.clone()), ..not_targeted() });
                     continue;
                 }
 

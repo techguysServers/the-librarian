@@ -2226,3 +2226,48 @@ fn a_claude_plugin_and_the_milestone_source_live_together() {
     let detail = row["cells"]["claude"]["detail"].as_str().unwrap_or_default();
     assert!(!detail.is_empty() && !detail.contains("newer") && !detail.contains("older"), "{row}");
 }
+
+#[test]
+fn a_command_named_like_a_skill_is_skipped_only_where_they_share_a_folder() {
+    let (home, repo) = (tempdir().unwrap(), tempdir().unwrap());
+    let (h, r) = (home.path(), repo.path());
+    create_marketplace(r); // a `review` command
+    let cursor = h.join(".cursor/skills/review/SKILL.md");
+    let read = |p: &Path| fs::read_to_string(p).unwrap();
+    let url = r.to_string_lossy().into_owned();
+    assert_eq!(librarian(h, &["add", &url, "--name", "team"]).0, 0);
+    assert!(read(&cursor).contains("grilling"), "the command, as a skill");
+
+    // The plugin gains a skill with the command's name: it takes over the copy we wrote.
+    write(&r.join("plugins/engineering/skills/review/SKILL.md"), "---\nname: review\ndescription: The review skill.\n---\nBody.\n");
+    commit_all(r, "a skill named like the command");
+    let (code, out, err) = librarian(h, &["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(format!("{out}{err}").contains("command 'review' of 'engineering' is not installed for cursor: the skill 'review' uses the same folder"), "{out}{err}");
+    assert!(read(&cursor).contains("The review skill"));
+    assert!(h.join(".claude/commands/review.md").exists() && h.join(".claude/skills/review/SKILL.md").exists());
+    assert!(h.join(".gemini/commands/review.toml").exists() && h.join(".gemini/skills/review/SKILL.md").exists());
+
+    // Stable: nothing to do, nothing missing, and --force does not remove the skill.
+    let (code, out, _) = librarian(h, &["sync", "--force"]);
+    assert_eq!((code, out.contains("0 changed")), (0, true), "{out}");
+    assert!(read(&cursor).contains("The review skill"));
+    assert_eq!(librarian(h, &["status", "--check"]).0, 0);
+
+    // A second plugin with a command of the same name: the first one listed keeps it, everywhere.
+    write(&r.join("plugins/pm/commands/review.md"), "---\ndescription: Other\n---\nThe other review.\n");
+    commit_all(r, "two /review");
+    let (code, out, err) = librarian(h, &["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(format!("{out}{err}").contains("command 'review' of 'pm' is not installed for claude"), "{out}{err}");
+    assert!(!read(&h.join(".claude/commands/review.md")).contains("The other review"));
+    let (code, out, _) = librarian(h, &["status", "--check"]);
+    assert_eq!(code, 0, "{out}");
+
+    // The skill goes away: the command is installed again.
+    fs::remove_dir_all(r.join("plugins/engineering/skills/review")).unwrap();
+    commit_all(r, "no more skill");
+    let (code, out, err) = librarian(h, &["update"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(read(&cursor).contains("grilling"));
+}

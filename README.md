@@ -145,6 +145,9 @@ librarian remove their-skills                                     # remove a sou
   the current version is served, so a machine that never had the locked one installs the current
   one, and there are no worktrees or commit messages for it. Items your Claude Code plugins
   already provide are still left to them.
+- When a skill and a command have the same name, Cursor gets only the skill (both would use one
+  folder there), and librarian says so. The other CLIs get both. When two
+  plugins of one source have an item with the same name, the first plugin's is installed.
 - Local paths work in any form: `~/x`, `./x`, `/abs/x`, `C:\Users\me\x`, `~\x`.
 
 ## Your config on every machine

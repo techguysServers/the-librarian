@@ -48,6 +48,8 @@ All installs use real file copies (never symlinks) so `cursor-agent` and all CLI
 | `gemini` | `~/.gemini/skills/<name>/` | `~/.gemini/commands/<name>.toml` | Managed block in `~/.gemini/GEMINI.md` | Convert `.md` -> `.toml`, `$ARGUMENTS` -> `{{args}}` |
 | `agents` | `~/.agents/skills/<name>/` | None | None | N/A |
 
+A skill and a command with the same name share a folder on `cursor`: the skill is installed, the command is skipped there with a warning (exit code unchanged) and installed everywhere else. When two plugins of one source provide the same item, the first one listed is installed and the other skipped, with a warning. A skipped item shows as not targeted in status, with the reason in `--json`. Two sources providing the same skill, command or rule is an error (exit 1), since either could be the one wanted.
+
 ### Shared skill folder
 
 Codex reads personal skills from `~/.agents/skills`, so `Target::skill_home()` maps `codex` to `agents`: skills for either target are planned, installed and recorded once, under `agents`. Status shows the same cell in both columns. A `codex` skill record in `state.json` (written before this change) points at `~/.codex/skills/<name>`; the next sync installs into `~/.agents/skills` and prunes that legacy copy (unless it was edited locally). Unmanaged skills in `~/.codex/skills` are never touched; `adopt --from codex` looks in both folders.
