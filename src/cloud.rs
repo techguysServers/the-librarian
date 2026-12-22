@@ -42,8 +42,11 @@ pub fn validate_env_name(name: &str) -> Result<()> {
 }
 
 /// The SessionStart hook's command line.
-pub fn session_command(remote: &str, token_env: &str) -> String {
-    let mut cmd = format!("{SESSION_MARKER} --remote {remote}");
+pub fn session_command(remote: Option<&str>, token_env: &str) -> String {
+    let mut cmd = SESSION_MARKER.to_string();
+    if let Some(remote) = remote {
+        cmd.push_str(&format!(" --remote {remote}"));
+    }
     if token_env != DEFAULT_TOKEN_ENV {
         cmd.push_str(&format!(" --token-env {token_env}"));
     }
@@ -59,8 +62,10 @@ pub fn credential_helper(token_env: &str) -> String {
 /// The URLs that get the token: the config remote and every source, normalized as librarian
 /// clones them, and only `https://github.com/` ones. Exact repos, not the whole owner, so the
 /// token never replaces the session's own access to the repos attached to it.
-pub fn credential_urls(remote: &str, sources: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = std::iter::once(remote.to_string())
+pub fn credential_urls(remote: Option<&str>, sources: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = remote
+        .map(str::to_string)
+        .into_iter()
         .chain(sources.iter().map(|s| crate::config::normalize_repo_url(s)))
         .filter(|u| u.starts_with("https://github.com/"))
         .collect();
@@ -105,8 +110,9 @@ mod tests {
     #[test]
     fn the_hook_command_names_the_remote_and_a_non_default_variable() {
         let url = "https://github.com/o/config.git";
-        assert_eq!(session_command(url, DEFAULT_TOKEN_ENV), format!("librarian cloud session --remote {url}"));
-        assert_eq!(session_command(url, "MY_TOKEN"), format!("librarian cloud session --remote {url} --token-env MY_TOKEN"));
+        assert_eq!(session_command(Some(url), DEFAULT_TOKEN_ENV), format!("librarian cloud session --remote {url}"));
+        assert_eq!(session_command(Some(url), "MY_TOKEN"), format!("librarian cloud session --remote {url} --token-env MY_TOKEN"));
+        assert_eq!(session_command(None, DEFAULT_TOKEN_ENV), "librarian cloud session");
     }
 
     #[test]
@@ -125,11 +131,11 @@ mod tests {
     #[test]
     fn the_token_goes_to_exact_github_repos_only() {
         let urls = credential_urls(
-            "https://github.com/o/config.git",
+            Some("https://github.com/o/config.git"),
             &["o/skills".into(), "git@github.com:o/ssh.git".into(), "https://gitlab.com/o/x.git".into(), "/local/repo".into(), "https://github.com/o/config.git".into()],
         );
         assert_eq!(urls, vec!["https://github.com/o/config.git", "https://github.com/o/skills.git"]);
-        assert!(credential_urls("/tmp/config", &[]).is_empty());
+        assert!(credential_urls(Some("/tmp/config"), &[]).is_empty());
     }
 
     #[test]

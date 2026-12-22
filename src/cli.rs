@@ -639,9 +639,10 @@ pub enum CloudAction {
     /// `claude-settings --apply --usage-hook`. Then run each repo's scripts/cloud-setup.sh as
     /// `librarian cloud repos` does; one that fails is a warning, and the session tries it again
     Setup {
-        /// The config repo each session clones
+        /// The config repo each session clones. Without it, sessions get the team skills Milestone
+        /// serves, and need no GitHub token
         #[arg(long, value_name = "URL")]
-        remote: String,
+        remote: Option<String>,
         /// The environment variable with a GitHub token that can read the config repo and the
         /// sources (read only when git asks, never stored)
         #[arg(long, value_name = "NAME", default_value = crate::cloud::DEFAULT_TOKEN_ENV)]
@@ -657,7 +658,8 @@ pub enum CloudAction {
     /// The SessionStart hook `cloud setup` adds. Updates librarian to the latest release (unless
     /// LIBRARIAN_NO_UPDATE_CHECK is set), gives the token in --token-env to the config repo and
     /// each https://github.com source (a git credential helper per exact repo), clones the
-    /// config (or, when it is already there, pulls it as `librarian pull` does), runs `librarian
+    /// config (or, when it is already there, pulls it as `librarian pull` does; without --remote,
+    /// writes one with the skills Milestone serves), runs `librarian
     /// update` (team sources at their latest commit), reports how it went to Milestone when there
     /// is a usage token, then prints `librarian status --warn`.
     /// Always exits 0 and prints `librarian: skills synced` plus a line telling the agent to run
@@ -665,9 +667,9 @@ pub enum CloudAction {
     /// `librarian: setup failed (...)`. Repos whose scripts/cloud-setup.sh or lockfiles changed
     /// since it last succeeded get `librarian cloud repos` in the background. Details go to cloud-session.log in the data folder
     Session {
-        /// The config repo to clone
+        /// The config repo to clone. Without it, the config is one `milestone` source
         #[arg(long, value_name = "URL")]
-        remote: String,
+        remote: Option<String>,
         /// The environment variable with the GitHub token
         #[arg(long, value_name = "NAME", default_value = crate::cloud::DEFAULT_TOKEN_ENV)]
         token_env: String,

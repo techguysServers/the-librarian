@@ -13,7 +13,7 @@ use the_librarian::background::{self, Run, State as BackgroundState, Step, StepS
 use the_librarian::cli::{BackgroundAction, Cli, CloudAction, Commands, PapercutAction, UsageAction, WorktreeAction};
 use the_librarian::config::{
     ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, UsageConfig, infer_source_name, normalize_repo_url,
-    starter_toml,
+    milestone_toml, starter_toml,
 };
 use the_librarian::doctor::{CheckStatus, Severity, run_doctor, usage_checks};
 use the_librarian::frontmatter::parse_markdown;
@@ -135,10 +135,10 @@ fn run() -> Result<ExitCode> {
         Commands::SelfUpdate { check, no_sync, json } => cmd_self_update(&paths, check, no_sync, json),
         Commands::Background { action } => cmd_background(&paths, action),
         Commands::Cloud { action: CloudAction::Setup { remote, token_env, link_dir, json } } => {
-            cmd_cloud_setup(&paths, &remote, &token_env, &link_dir, json)
+            cmd_cloud_setup(&paths, remote.as_deref(), &token_env, &link_dir, json)
         }
         Commands::Cloud { action: CloudAction::Session { remote, token_env } } => {
-            return Ok(cmd_cloud_session(&paths, &remote, &token_env));
+            return Ok(cmd_cloud_session(&paths, remote.as_deref(), &token_env));
         }
         Commands::Cloud { action: CloudAction::Repos { json } } => cmd_cloud_repos(&paths, json),
         Commands::Usage { action } => cmd_usage(&paths, action),
@@ -871,6 +871,10 @@ fn cmd_pull(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
     // runs `update`), so librarian.lock differs from the saved one. That change is redone below:
     // drop it, so origin's lock can come in.
     let cloud = crate::usage::state::is_remote();
+    if cloud && !git::is_repo(&paths.config_dir) {
+        // Set up without a config repo: only the sources can have something new.
+        return cmd_sync(paths, Some(Vec::new()), SyncOptions::default(), json);
+    }
     if cloud {
         discard_lock_only_edits(&paths.config_dir)?;
     }
@@ -1446,8 +1450,8 @@ struct CloudSetupReport {
 }
 
 /// `librarian cloud setup`: the setup script's part (no environment variables there).
-fn cmd_cloud_setup(paths: &LibrarianPaths, remote: &str, token_env: &str, link_dir: &Path, json: bool) -> Result<ExitCode> {
-    cloud::validate_remote(remote)?;
+fn cmd_cloud_setup(paths: &LibrarianPaths, remote: Option<&str>, token_env: &str, link_dir: &Path, json: bool) -> Result<ExitCode> {
+    remote.map_or(Ok(()), cloud::validate_remote)?;
     cloud::validate_env_name(token_env)?;
     let link = match cloud::link_binary(link_dir) {
         Ok(l) => Some(l),
@@ -1529,7 +1533,7 @@ fn print_repo_runs(runs: &[cloud_repos::RepoRun]) {
 const PULL_HINT: &str =
     "librarian: skills saved or published after this session started (yours from another machine or session, or your team's) are not here yet: run `librarian pull` to get them";
 
-fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> ExitCode {
+fn cmd_cloud_session(paths: &LibrarianPaths, remote: Option<&str>, token_env: &str) -> ExitCode {
     use std::io::Write;
     use std::process::Command;
     let log_path = paths.data_dir.join("cloud-session.log");
@@ -1548,7 +1552,7 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
             let _ = writeln!(f, "{} {text}", Utc::now().format("%H:%M:%S"));
         }
     };
-    note(&format!("librarian {} cloud session, remote {remote}", self_update::CURRENT));
+    note(&format!("librarian {} cloud session, {}", self_update::CURRENT, remote.map_or("no config repo".into(), |r| format!("remote {r}"))));
 
     // This is a run too: the Stop hook starts the next one an interval from now.
     let _ = BackgroundState::edit(paths, |s| s.started_at = Some(Utc::now()));
@@ -1574,7 +1578,9 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
                     Ok(new) => {
                         note(&format!("updated to {latest}; continuing with {}", new.display()));
                         let rerun = Command::new(&new)
-                            .args(["cloud", "session", "--remote", remote, "--token-env", token_env])
+                            .args(["cloud", "session"])
+                            .args(remote.iter().flat_map(|r| ["--remote", r]))
+                            .args(["--token-env", token_env])
                             .env(cloud::UPDATED_FROM_ENV, self_update::CURRENT)
                             .status();
                         match rerun {
@@ -1605,23 +1611,33 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
     // 2. Token, config, sync.
     let token_set = std::env::var(token_env).is_ok_and(|v| !v.trim().is_empty());
     let result = (|| -> Result<i32> {
-        cloud::validate_remote(remote)?;
+        remote.map_or(Ok(()), cloud::validate_remote)?;
         cloud::validate_env_name(token_env)?;
         let helper = cloud::credential_helper(token_env);
         if token_set {
             for url in cloud::credential_urls(remote, &[]) {
                 cloud::set_credential(&url, &helper)?;
             }
-        } else {
+        } else if remote.is_some() {
             note(&format!("{token_env} is not set: only public repos can be read"));
         }
         if !paths.config_file().exists() {
             if !dir_is_empty(&paths.config_dir) {
                 bail!("{} has files but no librarian.toml", paths.config_dir.display());
             }
-            git::clone(remote, &paths.config_dir)?;
-            note(&format!("cloned {remote} into {}", paths.config_dir.display()));
-        } else {
+            match remote {
+                Some(remote) => {
+                    git::clone(remote, &paths.config_dir)?;
+                    note(&format!("cloned {remote} into {}", paths.config_dir.display()));
+                }
+                None => {
+                    fs::create_dir_all(&paths.config_dir)
+                        .and_then(|()| fs::write(paths.config_file(), milestone_toml()))
+                        .with_context(|| format!("Failed to write {}", paths.config_file().display()))?;
+                    note("wrote a config with the team skills Milestone serves");
+                }
+            }
+        } else if remote.is_some() {
             // A copy from the environment's cache or an earlier session: bring it up to date.
             // A failed pull is logged and the session syncs the copy it has.
             match pull_config(&paths.config_dir) {

@@ -606,6 +606,11 @@ impl Config {
     }
 }
 
+/// The config of a cloud session with no config repo: the team's skills, as Milestone serves them.
+pub fn milestone_toml() -> String {
+    format!("{}\n[[sources]]\nname = \"{MILESTONE_REPO}\"\nrepo = \"{MILESTONE_REPO}\"\n", starter_toml())
+}
+
 pub fn starter_toml() -> &'static str {
     r#"version = 1
 

@@ -56,7 +56,7 @@ To delete a personal skill: delete its folder under `personal/skills/`, then `li
 | Which skills does the whole team use? | Milestone's AI usage page (needs usage reporting); `librarian stats` covers this machine only |
 | Is usage reporting to Milestone working? | `librarian usage status` |
 | Is librarian up to date, does it update itself? | `librarian background status` (a job at login and every 30 minutes updates librarian and the skills; `background run` does it now) |
-| Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>`; a repo's own packages go in its `scripts/cloud-setup.sh`, which that command runs (`librarian cloud repos` runs it again); the user adds `LIBRARIAN_GITHUB_TOKEN` |
+| Set up a Claude Code cloud environment | setup script: the installer line, then `"$HOME/.cargo/bin/librarian" cloud setup --remote <config repo https URL>` (no `--remote`: only the skills Milestone serves, no GitHub token); a repo's own packages go in its `scripts/cloud-setup.sh`, which that command runs (`librarian cloud repos` runs it again); with `--remote`, the user adds `LIBRARIAN_GITHUB_TOKEN` |
 
 Report findings in plain words and quote the hint `doctor` gives.
 
