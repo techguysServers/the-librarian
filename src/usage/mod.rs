@@ -707,7 +707,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
     let scan_start = Utc::now();
     let st = UsageState::load(paths);
     let files = claude::list_files(&claude::projects_dir(paths));
-    let catch_up = opts.session.is_none() && st.format < state::FORMAT && opts.since >= Duration::days(PUSH_DAYS);
+    let mut catch_up = opts.session.is_none() && st.format < state::FORMAT && opts.since >= Duration::days(PUSH_DAYS);
     let select = match &opts.session {
         Some(id) => Select::Session(id),
         // The first push of a librarian that sends more than the last one did reads the last 30
@@ -717,7 +717,16 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
         }
         None => Select::Since { cutoff: scan_start - opts.since, state: Some(&st) },
     };
-    let (sessions, candidates) = collect(&files, &select);
+    let (mut sessions, mut candidates) = collect(&files, &select);
+    let guarded = |d: &SessionData| {
+        opts.skip_guarded && d.cwd.as_deref().is_some_and(|c| crate::background::macos_guards(&paths.home_dir, Path::new(c)))
+    };
+    // The catch-up is done once for every session, so it waits for a push that can read them all:
+    // the next one from the Stop hook. This one sends only what changed.
+    if catch_up && sessions.iter().any(guarded) {
+        catch_up = false;
+        (sessions, candidates) = collect(&files, &Select::Since { cutoff: scan_start - opts.since, state: Some(&st) });
+    }
     let mut report = PushReport {
         endpoint: setup.endpoint.url.clone(),
         dry_run: opts.dry_run,
@@ -733,7 +742,7 @@ pub fn push(setup: &Setup, token: Option<&Token>, opts: &PushOptions) -> Result<
     let mut repos = RepoResolver::default();
     let mut to_send = Vec::new();
     for d in &sessions {
-        if opts.skip_guarded && d.cwd.as_deref().is_some_and(|c| crate::background::macos_guards(&paths.home_dir, Path::new(c))) {
+        if guarded(d) {
             continue;
         }
         // A folder deleted since (a worktree) keeps the repo Milestone already has.

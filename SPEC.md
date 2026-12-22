@@ -139,7 +139,7 @@ A short job, not a resident process. **What starts it:** launchd on macOS (`~/Li
 2. `config`: `git checkout librarian.lock`, then `pull`; the edited lock is put back when nothing was pulled. Never commits or pushes.
 3. `skills`: as `update`, without `--force`. In Claude Code cloud, steps 2 and 4 do not run, and this one only after an update, as `sync`.
 4. `hooks`: when Claude Code is in use and a target, adds the `status --warn` SessionStart hook and, with a usage token, the Stop hook when missing (as `claude-settings --apply` would, but no permission or sandbox entry).
-5. `usage`: with a token, `usage push --since 7d`. Started by launchd, it leaves out sessions whose folder is under Documents, Desktop, Downloads, `Library/Mobile Documents`, `Library/CloudStorage` or `/Volumes`: macOS guards those, so their repo could not be read.
+5. `usage`: with a token, `usage push --since 7d`. Started by launchd, it leaves out sessions whose folder is under Documents, Desktop, Downloads, `Library/Mobile Documents`, `Library/CloudStorage` or `/Volumes`: macOS guards those, so their repo could not be read. While such a session is among the last 30 days', it also leaves the 30-day catch-up after a release to the Stop hook's push.
 
 **Notices.** `failing_since` is the first failed run since a good one. While `mode` is on and `failing_since` is not over 24 hours old, the newer-release notices and the daily upstream check of `status --warn` are off. After 24 hours, `status --warn` prints the failed steps, and `doctor` reports `background.failing` (Warn; `background.not-installed` when the service is missing).
 

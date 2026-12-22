@@ -2306,3 +2306,35 @@ chmod +x "$dir/librarian.new" && mv "$dir/librarian.new" "$dir/librarian"
         assert_eq!(checks_of(&server), 1);
     }
 }
+
+/// A run started by launchd cannot read the repo of a session under ~/Documents. It leaves that
+/// session, and the catch-up after a release, to the Stop hook's push.
+#[test]
+fn a_push_that_skips_guarded_sessions_does_not_count_as_the_catch_up() {
+    use the_librarian::config::UsageConfig;
+    use the_librarian::paths::LibrarianPaths;
+    use the_librarian::usage::{PushOptions, Setup, push, state::{FORMAT, Token, UsageState}};
+    let home = tempdir().unwrap();
+    let h = home.path();
+    let f = usage_fixture(h);
+    let file = h.join(".claude/projects/-elsewhere").join(format!("{}.jsonl", f.other));
+    let guarded = serde_json::to_string(&h.join("Documents").join("app")).unwrap();
+    let text = fs::read_to_string(&file).unwrap().replace("\"/nonexistent-librarian-test/elsewhere\"", &guarded);
+    fs::write(&file, text).unwrap();
+
+    let server = milestone(|_, _| accept(&[]));
+    let paths = LibrarianPaths::with_home(h);
+    let setup = Setup::new(&paths, &UsageConfig { endpoint: Some(server.url.clone()), ..Default::default() });
+    let token = Token { value: GOOD.into(), file: None };
+    let send = |skip_guarded| {
+        let opts = PushOptions { since: chrono::Duration::days(7), session: None, dry_run: false, skip_guarded };
+        push(&setup, Some(&token), &opts).unwrap().accepted
+    };
+    assert_eq!(send(true), 1, "only the session it can read");
+    let st = UsageState::load(&paths);
+    assert!(st.format < FORMAT, "the catch-up is still to do");
+    assert!(!st.sessions.contains_key(&f.other), "and so is the guarded session");
+    assert_eq!(send(false), 2, "the Stop hook's push catches up with every session");
+    assert_eq!(UsageState::load(&paths).format, FORMAT);
+    assert_eq!((send(true), send(false)), (0, 0));
+}
