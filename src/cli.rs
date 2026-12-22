@@ -32,6 +32,9 @@ pub enum Commands {
         /// Do not make the config folder a git repo
         #[arg(long)]
         no_git: bool,
+        /// Do not keep librarian up to date in the background (see `librarian background`)
+        #[arg(long)]
+        no_background: bool,
     },
 
     /// Show skill, command and rule version/drift matrix across CLIs
@@ -365,6 +368,15 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Librarian in the background: a short job at login and every 30 minutes (launchd on macOS, a
+    /// systemd user timer on Linux, the Claude Code hooks elsewhere) that updates librarian, pulls
+    /// your config, installs the latest skills, puts missing hooks back and sends usage. `init`
+    /// and the SessionStart hook turn it on once; after `off` it stays off
+    Background {
+        #[command(subcommand)]
+        action: BackgroundAction,
+    },
+
     /// Claude Code cloud environments: `setup` goes in the environment's setup script, `session`
     /// is the SessionStart hook it adds. Both live in the binary, so a new release changes them
     /// without editing any setup script
@@ -379,6 +391,37 @@ pub enum Commands {
     Usage {
         #[command(subcommand)]
         action: UsageAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackgroundAction {
+    /// Turn it on, or install it again, and start a run
+    On {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn it off and remove the service. It stays off until `background on`
+    Off {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether it is on, what starts it, and how the last run went
+    Status {
+        /// Exit with status 1 when it is off, not installed or failing for over a day
+        #[arg(long)]
+        check: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Do one run now: what the service starts. Exits 1 when a step failed
+    Run {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 

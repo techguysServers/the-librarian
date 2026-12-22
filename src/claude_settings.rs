@@ -55,6 +55,7 @@ pub const EXCLUDED_COMMAND: &str = "librarian *";
 const ALLOW_COMMANDS: &[&str] = &[
     "status", "diff", "doctor", "explain", "stats", "rules", "claude-settings", "sync", "update",
     "new", "adopt", "save", "pull", "self-update", "papercut", "report",
+    "background",
 ];
 
 /// Commands that change which sources are installed, or set up a machine: always ask.
@@ -143,6 +144,7 @@ pub fn wanted(data_dir: &str, config_dir: &str, usage_hook: bool) -> Vec<Entry> 
         out.push(Entry { key: "permissions.ask", value: format!("Bash(librarian {cmd} *)") });
     }
     out.push(Entry { key: "permissions.ask", value: "Bash(librarian claude-settings *--apply*)".into() });
+    out.push(Entry { key: "permissions.ask", value: "Bash(librarian background off *)".into() });
     for cmd in FORCE_COMMANDS {
         out.push(Entry { key: "permissions.ask", value: format!("Bash(librarian {cmd} *--force*)") });
     }
@@ -324,6 +326,24 @@ pub fn add_usage_hook(paths: &LibrarianPaths) -> Result<HookEdit> {
     let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
     let changed = add_hook(&mut root, "Stop", USAGE_HOOK_COMMAND, USAGE_HOOK_LINE)
         .with_context(|| format!("Cannot add the Stop hook to {} (nothing was written)", file.display()))?;
+    let backup = if changed { write_settings(&file, &root, created)? } else { None };
+    Ok(HookEdit { settings_file: file, changed, backup })
+}
+
+/// Put back the hooks librarian works from, the SessionStart one and, with a usage token, the Stop
+/// one (same backup and atomic write as `--apply`). Permissions and sandbox entries are left as
+/// they are. Used by background runs.
+pub fn restore_hooks(paths: &LibrarianPaths) -> Result<HookEdit> {
+    let file = settings_file(paths);
+    let existing = read_settings(&file)?;
+    let created = existing.is_none();
+    let mut root = existing.unwrap_or_else(|| Value::Object(Map::new()));
+    let context = || format!("Cannot add librarian's hooks to {} (nothing was written)", file.display());
+    let start = !has_hook(&root, "SessionStart", crate::cloud::SESSION_MARKER)
+        && add_hook(&mut root, "SessionStart", HOOK_COMMAND, HOOK_COMMAND).with_context(context)?;
+    let stop = usage_hook_status(paths, false).wanted
+        && add_hook(&mut root, "Stop", USAGE_HOOK_COMMAND, USAGE_HOOK_LINE).with_context(context)?;
+    let changed = start || stop;
     let backup = if changed { write_settings(&file, &root, created)? } else { None };
     Ok(HookEdit { settings_file: file, changed, backup })
 }
@@ -531,7 +551,7 @@ pub fn nudge(paths: &LibrarianPaths, config: &Config) -> Option<Nudge> {
 }
 
 /// `claude` is in `[defaults] targets` or in a source's `targets`.
-fn targets_claude(config: &Config) -> bool {
+pub fn targets_claude(config: &Config) -> bool {
     config.defaults.targets.contains(&Target::Claude)
         || config.sources.iter().any(|s| s.targets.as_ref().is_some_and(|t| t.contains(&Target::Claude)))
 }

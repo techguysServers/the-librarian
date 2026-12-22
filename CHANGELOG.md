@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.14.0](https://github.com/techguysServers/the-librarian/compare/v1.13.1...v1.14.0) (2026-12-22)
+
+
+### Features
+
+* librarian keeps itself and the skills up to date in the background ([#35](https://github.com/techguysServers/the-librarian/issues/35)) ([689cb6e](https://github.com/techguysServers/the-librarian/commit/689cb6e7cd2de41749ebf82ac9fe89f428762bf5))
+
+
+### Bug Fixes
+
+* send every session again after a correction ([#37](https://github.com/techguysServers/the-librarian/issues/37)) ([53c17a7](https://github.com/techguysServers/the-librarian/commit/53c17a7aa6536e6d655717dd1c57a31ec94d0c4a))
+
 ## [1.13.1](https://github.com/techguysServers/the-librarian/compare/v1.13.0...v1.13.1) (2026-12-22)
 
 

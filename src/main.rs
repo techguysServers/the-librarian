@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use the_librarian::changes::compare_locks;
-use the_librarian::cli::{Cli, CloudAction, Commands, PapercutAction, UsageAction, WorktreeAction};
+use the_librarian::background::{self, Run, State as BackgroundState, Step, StepStatus};
+use the_librarian::cli::{BackgroundAction, Cli, CloudAction, Commands, PapercutAction, UsageAction, WorktreeAction};
 use the_librarian::config::{
     ArtifactKind, BUILTIN_SOURCE, Config, SourceConfig, Target, UsageConfig, infer_source_name, normalize_repo_url,
     starter_toml,
@@ -62,8 +63,24 @@ fn run() -> Result<ExitCode> {
             | Commands::Doctor { .. }
     );
 
+    let changes = matches!(
+        cli.command,
+        Commands::Init { .. }
+            | Commands::Sync { .. }
+            | Commands::Update { .. }
+            | Commands::Save { .. }
+            | Commands::Pull { .. }
+            | Commands::Add { .. }
+            | Commands::Remove { .. }
+            | Commands::New { .. }
+            | Commands::Adopt { .. }
+    );
+    let changes = if changes { background::lock_changes(&paths)? } else { None };
+
     let result = match cli.command {
-        Commands::Init { force, remote, no_git } => cmd_init(&paths, force, remote.as_deref(), no_git),
+        Commands::Init { force, remote, no_git, no_background } => {
+            cmd_init(&paths, force, remote.as_deref(), no_git).inspect(|_| start_background(&paths, no_background))
+        }
         Commands::Status { remote, remote_ttl, all, check, quiet, warn, json } => {
             if warn {
                 return Ok(cmd_status_warn(&paths, remote, remote_ttl.as_deref()));
@@ -114,6 +131,7 @@ fn run() -> Result<ExitCode> {
         Commands::ClaudeSettings { apply, usage_hook, json } => cmd_claude_settings(&paths, apply, usage_hook, json),
         Commands::Worktree { action } => cmd_worktree(&paths, action),
         Commands::SelfUpdate { check, no_sync, json } => cmd_self_update(&paths, check, no_sync, json),
+        Commands::Background { action } => cmd_background(&paths, action),
         Commands::Cloud { action: CloudAction::Setup { remote, token_env, link_dir, json } } => {
             cmd_cloud_setup(&paths, &remote, &token_env, &link_dir, json)
         }
@@ -123,6 +141,7 @@ fn run() -> Result<ExitCode> {
         Commands::Cloud { action: CloudAction::Repos { json } } => cmd_cloud_repos(&paths, json),
         Commands::Usage { action } => cmd_usage(&paths, action),
     };
+    drop(changes);
     if notify {
         warn_if_outdated(&paths);
     }
@@ -130,7 +149,11 @@ fn run() -> Result<ExitCode> {
 }
 
 /// One `warn:` line on stderr when a newer librarian release is out (checked at most once a day).
+/// Not when the background job takes care of it.
 fn warn_if_outdated(paths: &LibrarianPaths) {
+    if BackgroundState::load(paths).takes_care(Utc::now()) {
+        return;
+    }
     if let Some(notice) = self_update::notice(paths) {
         eprintln!("{} {}", "warn:".yellow().bold(), notice.warning());
     }
@@ -320,7 +343,7 @@ fn cmd_status(
     let (report, cache_dirty) =
         status::build_status_with_remote(paths, &config, &lock, &mut state, remote_mode, all)?;
     if cache_dirty {
-        state.save(&paths.state_file())?;
+        state.save_checks(&paths.state_file())?;
     }
     let problems = report.problems();
     if json {
@@ -356,8 +379,16 @@ const WARN_UPSTREAM_TTL_HOURS: i64 = 24;
 /// gets its own line first, worded for the agent that reads it, then skills that changed upstream
 /// (checked once a day unless `--remote` / `--remote-ttl` says otherwise), then other problems.
 fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str>) -> ExitCode {
+    let background = BackgroundState::load(paths);
+    let takes_care = background.takes_care(Utc::now());
+    if background.is_on()
+        && let Some(trouble) = background.trouble(Utc::now())
+    {
+        println!("librarian: background updates are {trouble}. Run `librarian background run`, fix what it reports and tell the user in one line.");
+    }
     // Before the skills check, which saves state.json after reading it.
-    if let Some(notice) = self_update::notice(paths) {
+    if !takes_care
+        && let Some(notice) = self_update::notice(paths) {
         println!("{}", notice.session_line());
     }
     // Without a flag, a daily check: team skills published since the last `librarian update`
@@ -368,7 +399,7 @@ fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str
     let result = (|| -> Result<(Vec<String>, Vec<String>)> {
         let remote_mode = if !implicit {
             resolve_remote_check(remote, remote_ttl)?
-        } else if self_update::check_disabled() || crate::usage::state::is_remote() {
+        } else if takes_care || self_update::check_disabled() || crate::usage::state::is_remote() {
             RemoteCheck::Off
         } else {
             RemoteCheck::Ttl(chrono::Duration::hours(WARN_UPSTREAM_TTL_HOURS))
@@ -385,7 +416,7 @@ fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str
             false,
         )?;
         if cache_dirty {
-            let _ = state.save(&paths.state_file());
+            let _ = state.save_checks(&paths.state_file());
         }
         let behind: Vec<String> = report.sources.iter().filter(|s| s.upstream_outdated).map(|s| s.name.clone()).collect();
         let mut rest = report.clone();
@@ -419,7 +450,212 @@ fn cmd_status_warn(paths: &LibrarianPaths, remote: bool, remote_ttl: Option<&str
         }
         Err(e) => println!("librarian: could not check skills ({e:#})"),
     }
+    // Last: a run it starts changes the skills checked above.
+    if let Some(line) = background::from_session_start(paths) {
+        println!("{line}");
+    }
     ExitCode::SUCCESS
+}
+
+/// The end of `init`: keep this machine current from now on.
+fn start_background(paths: &LibrarianPaths, no_background: bool) {
+    if no_background {
+        if let Err(e) = background::turn_off(paths) {
+            eprintln!("{} {e:#}", "warn:".yellow().bold());
+        }
+        return;
+    }
+    match background::turn_on_first_time(paths) {
+        None => {}
+        Some(Ok(on)) => println!(
+            "\nlibrarian keeps itself and your skills up to date in the background ({}). `librarian background off` turns it off.",
+            on.service.describe()
+        ),
+        Some(Err(e)) => eprintln!("{} not running in the background: {e:#}", "warn:".yellow().bold()),
+    }
+}
+
+fn cmd_background(paths: &LibrarianPaths, action: BackgroundAction) -> Result<ExitCode> {
+    match action {
+        BackgroundAction::On { json } => {
+            let on = background::turn_on(paths, true)?;
+            if json {
+                print_json(&on)?;
+            } else {
+                println!("{} librarian runs in the background: {}", "ok".green().bold(), on.service.describe());
+                if let Some(w) = &on.warning {
+                    println!("{} {w}", "warn:".yellow().bold());
+                }
+                println!("Log: {}", on.log.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        BackgroundAction::Off { json } => {
+            background::turn_off(paths)?;
+            if json {
+                print_json(&serde_json::json!({ "mode": "off" }))?;
+            } else {
+                println!("{} librarian no longer runs in the background (`librarian background on` turns it on again).", "ok".green().bold());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        BackgroundAction::Status { check, json } => {
+            let state = BackgroundState::load(paths);
+            let installed = background::installed(paths, &state);
+            let trouble = state.trouble(Utc::now());
+            let healthy = state.is_on() && installed && trouble.is_none();
+            if json {
+                let mut value = serde_json::to_value(&state)?;
+                value["healthy"] = healthy.into();
+                value["installed"] = installed.into();
+                value["log"] = background::log_file(paths).display().to_string().into();
+                print_json(&value)?;
+            } else {
+                output::print_background(&state, installed, trouble.as_deref(), &background::log_file(paths));
+            }
+            Ok(if check && !healthy { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        }
+        BackgroundAction::Run { json } => cmd_background_run(paths, json),
+    }
+}
+
+/// `background run`: every step runs whatever happened to the others, and nothing prompts.
+fn cmd_background_run(paths: &LibrarianPaths, json: bool) -> Result<ExitCode> {
+    let Some(guard) = background::lock_run(paths)? else {
+        if json {
+            print_json(&serde_json::json!({ "already_running": true }))?;
+        } else {
+            println!("Another background run is going.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    background::trim_log(paths);
+    std::thread::spawn(|| {
+        std::thread::sleep(background::MAX_RUN);
+        eprintln!("librarian: the background run took over {} minutes and was ended", background::MAX_RUN.as_secs() / 60);
+        std::process::exit(1);
+    });
+    let now = Utc::now();
+    BackgroundState::edit(paths, |s| s.started_at = Some(now))?;
+    let updated_from = std::env::var(background::UPDATED_FROM_ENV).ok().filter(|v| !v.trim().is_empty());
+    let cloud = usage_state::is_remote();
+    let mut steps = Vec::new();
+    let mut step = |name: &str, result: Result<(StepStatus, String)>| {
+        let (status, detail) = result.unwrap_or_else(|e| (StepStatus::Failed, format!("{e:#}")));
+        steps.push(Step { name: name.into(), status, detail });
+    };
+
+    // 1. The latest release, then the rest of the work by that binary.
+    if let Some(from) = &updated_from {
+        step("update", Ok((StepStatus::Ok, format!("updated {from} -> {}", self_update::CURRENT))));
+    } else if self_update::check_disabled() {
+        step("update", Ok((StepStatus::Skipped, format!("{} is set", self_update::NO_CHECK_ENV))));
+    } else {
+        match update_binary(paths) {
+            Ok(None) => step("update", Ok((StepStatus::Ok, format!("{} is the latest", self_update::CURRENT)))),
+            Ok(Some(new)) => {
+                drop(guard); // the new binary takes it
+                let mut cmd = std::process::Command::new(&new);
+                cmd.args(["background", "run"]).env(background::UPDATED_FROM_ENV, self_update::CURRENT);
+                if json {
+                    cmd.arg("--json");
+                }
+                let status = cmd.status().with_context(|| format!("Could not run the new {}", new.display()))?;
+                return Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+            }
+            Err(e) => step("update", Err(e)),
+        }
+    }
+
+    // 2. The config repo and the skills. A cloud session keeps the skills it started with
+    //    (`librarian pull` is the agent's to run); only the skill in a new binary is installed.
+    if !paths.config_file().exists() {
+        step("skills", Ok((StepStatus::Skipped, "no librarian.toml yet (`librarian init`)".into())));
+    } else if !cloud || updated_from.is_some() {
+        match background::lock_changes(paths) {
+            Err(e) => step("skills", Err(e)),
+            Ok(_lock) => {
+                if !cloud {
+                    step("config", pull_config_in_background(&paths.config_dir));
+                }
+                step("skills", sync_in_background(paths, !cloud));
+            }
+        }
+    }
+
+    // 3. The hooks and the usage.
+    if !cloud && claude_settings::claude_code_in_use(paths) && load_config_or_default(paths).is_ok_and(|c| claude_settings::targets_claude(&c)) {
+        step("hooks", claude_settings::restore_hooks(paths).map(|e| {
+            (StepStatus::Ok, if e.changed { format!("put back in {}", e.settings_file.display()) } else { "in place".into() })
+        }));
+    }
+    if let Some(token) = usage_state::find_token(paths) {
+        step("usage", usage_config(paths).and_then(|config| {
+            let opts = PushOptions {
+                since: chrono::Duration::days(usage::PUSH_DAYS),
+                session: None,
+                dry_run: false,
+                skip_guarded: background::started_by_launchd(),
+            };
+            let r = usage::push(&usage::Setup::new(paths, &config), Some(&token), &opts)?;
+            match r.errors.first() {
+                Some(e) => bail!("{e}"),
+                None => Ok((StepStatus::Ok, format!("{} session(s) sent", r.accepted))),
+            }
+        }));
+    }
+
+    let run = Run { at: now, version: self_update::CURRENT.into(), steps };
+    BackgroundState::edit(paths, |s| s.record(run.clone(), updated_from))?;
+    if json {
+        print_json(&run)?;
+    } else {
+        output::print_background_run(&run);
+    }
+    Ok(if run.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// Install the latest release when it is newer, and return the new binary.
+fn update_binary(paths: &LibrarianPaths) -> Result<Option<std::path::PathBuf>> {
+    let latest = self_update::check_now(paths)?;
+    if !self_update::is_newer(&latest, self_update::CURRENT) {
+        return Ok(None);
+    }
+    let dir = self_update::install_dir()?;
+    self_update::install(&latest, &dir)?;
+    Ok(Some(self_update::binary_in(&dir)))
+}
+
+/// Bring in what other machines saved. Uncommitted edits stay, and stop it when they are in the
+/// way, except those of librarian.lock: the last run's `update` made them, and the one that
+/// follows makes them again.
+fn pull_config_in_background(dir: &Path) -> Result<(StepStatus, String)> {
+    if !git::is_repo(dir) || git::run_in(dir, &["remote"])?.trim().is_empty() {
+        return Ok((StepStatus::Skipped, "the config folder has no remote".into()));
+    }
+    let lock = dir.join("librarian.lock");
+    let edited = fs::read(&lock).ok();
+    let _ = git::run_in(dir, &["checkout", "--", "librarian.lock"]);
+    let pulled = pull_config(dir);
+    if !matches!(&pulled, Ok(p) if p.commits > 0)
+        && let Some(edited) = edited
+    {
+        fs::write(&lock, edited).with_context(|| format!("Could not write {}", lock.display()))?;
+    }
+    let p = pulled?;
+    Ok((StepStatus::Ok, if p.commits == 0 { format!("up to date ({})", p.after) } else { format!("pulled {} commit(s): {} -> {}", p.commits, p.before, p.after) }))
+}
+
+/// `update` (or `sync`): edited copies are left alone, as always.
+fn sync_in_background(paths: &LibrarianPaths, update: bool) -> Result<(StepStatus, String)> {
+    let config = load_config(paths)?;
+    let mut lock = load_lock(paths)?;
+    let mut state = MachineState::load_or_default(&paths.state_file())?;
+    let all = BTreeSet::new();
+    let report = resolve_and_sync(paths, &config, &mut lock, &mut state, update.then_some(&all), SyncOptions::default())?;
+    lock.save(&paths.lock_file())?;
+    state.save(&paths.state_file())?;
+    Ok((StepStatus::Ok, output::sync_summary(&report)))
 }
 
 #[derive(Serialize)]
@@ -1295,6 +1531,9 @@ fn cmd_cloud_session(paths: &LibrarianPaths, remote: &str, token_env: &str) -> E
     };
     note(&format!("librarian {} cloud session, remote {remote}", self_update::CURRENT));
 
+    // This is a run too: the Stop hook starts the next one an interval from now.
+    let _ = BackgroundState::edit(paths, |s| s.started_at = Some(Utc::now()));
+
     // 1. The latest release, then the rest of the work by that binary.
     let mut update = health::Update {
         status: if updated_from.is_some() {
@@ -1779,7 +2018,7 @@ fn cmd_usage_connect(
     let env_wins = std::env::var(usage_state::TOKEN_ENV).is_ok_and(|v| !v.trim().is_empty() && v.trim() != token);
     let backfill = (!no_backfill).then(|| {
         let saved = Token { value: token.clone(), file: Some(token_file.clone()) };
-        let opts = PushOptions { since: chrono::Duration::days(usage::BACKFILL_DAYS), session: None, dry_run: false };
+        let opts = PushOptions { since: chrono::Duration::days(usage::BACKFILL_DAYS), session: None, dry_run: false, skip_guarded: false };
         usage::push(&setup, Some(&saved), &opts)
     });
     let (backfill, backfill_error) = match backfill {
@@ -1864,7 +2103,7 @@ fn cmd_usage_push(paths: &LibrarianPaths, since: &str, session: Option<String>, 
     let config = usage_config(paths)?;
     let setup = usage::Setup::new(paths, &config);
     let token = usage_state::find_token(paths);
-    let report = usage::push(&setup, token.as_ref(), &PushOptions { since, session, dry_run })?;
+    let report = usage::push(&setup, token.as_ref(), &PushOptions { since, session, dry_run, skip_guarded: false })?;
     if json {
         print_json(&report)?;
     } else if dry_run {
@@ -1897,6 +2136,11 @@ fn cmd_usage_hook() {
             return None;
         }
         let paths = LibrarianPaths::detect().ok()?;
+        // It sends the usage too, with the newest librarian. Two pushes at once could leave the
+        // older one's numbers in Milestone.
+        if background::from_stop(&paths) {
+            return Some(());
+        }
         usage_state::find_token(&paths)?;
         let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
         // The whole backlog, not only this session: a turn the user interrupted fires no Stop,
@@ -1905,31 +2149,12 @@ fn cmd_usage_hook() {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        detach(&mut cmd);
+        background::detach(&mut cmd);
         cmd.spawn().ok()?;
         Some(())
     };
     let _ = spawn();
 }
-
-/// Run the child in its own process group (Unix) or detached from the console (Windows), so it
-/// outlives the hook and Claude Code does not wait for it.
-#[cfg(unix)]
-fn detach(cmd: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn detach(_cmd: &mut std::process::Command) {}
 
 fn cmd_usage_status(paths: &LibrarianPaths, check: bool, json: bool) -> Result<ExitCode> {
     let config = usage_config(paths)?;

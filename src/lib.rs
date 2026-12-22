@@ -1,3 +1,4 @@
+pub mod background;
 pub mod builtin;
 pub mod changes;
 pub mod claude_plugins;

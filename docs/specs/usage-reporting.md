@@ -305,7 +305,9 @@ environment's settings, then run `librarian claude-settings --apply` from the se
   neither a skill nor a command known here is a built-in (`/clear`) and is left out.
 - `usage-state.json` has a `format`, raised when a push gains or corrects something Milestone
   should also get for sessions it already accepted. The first full push (`--since` 7 days or more,
-  no `--session`) after such a release reads the last 30 days again; it is repeated until it goes
+  no `--session`) after such a release reads the last 30 days again and sends
+  every session, also those whose hash did not change: Milestone keeps active time only from a
+  librarian that measures it right, so it needs them from this one. It is repeated until it goes
   through.
 
 ### Active time

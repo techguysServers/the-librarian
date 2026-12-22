@@ -211,7 +211,7 @@ pub fn notice(paths: &LibrarianPaths) -> Option<Notice> {
     if fresh(state.release_check.as_ref(), now).is_none() {
         let fetched = latest(CHECK_TIMEOUT).ok();
         state.release_check = Some(record(state.release_check.as_ref(), fetched, now));
-        let _ = state.save(&path);
+        let _ = state.save_checks(&path);
     }
     notice_from(state.release_check.as_ref(), CURRENT)
 }
@@ -222,7 +222,7 @@ pub fn check_now(paths: &LibrarianPaths) -> Result<String> {
     let path = paths.state_file();
     if let Ok(mut state) = MachineState::load_or_default(&path) {
         state.release_check = Some(ReleaseCheck { latest: Some(latest.clone()), checked_at: Utc::now() });
-        let _ = state.save(&path);
+        let _ = state.save_checks(&path);
     }
     Ok(latest)
 }
@@ -254,8 +254,25 @@ fn installer_name() -> &'static str {
 }
 
 /// Install release `version` into `dir` (the dist installer, or `cargo install` when that fails
-/// in Claude Code cloud), then check that the binary there reports `version`.
+/// in Claude Code cloud), then check that the binary there reports `version`. When it does not,
+/// the binary that was there comes back: nobody may be watching a background update, and a
+/// librarian that does not start could not repair itself.
 pub fn install(version: &str, dir: &Path) -> Result<()> {
+    let exe = binary_in(dir);
+    let kept = dir.join(format!(".librarian-previous-{}", std::process::id()));
+    // On Windows the running .exe is renamed instead (`run_installer`).
+    let keep = cfg!(not(windows)) && std::fs::copy(&exe, &kept).is_ok();
+    let result = install_and_check(version, dir);
+    if keep {
+        if result.is_err() {
+            let _ = std::fs::rename(&kept, &exe);
+        }
+        let _ = std::fs::remove_file(&kept);
+    }
+    result
+}
+
+fn install_and_check(version: &str, dir: &Path) -> Result<()> {
     if let Err(e) = run_dist_installer(version, dir) {
         if !crates_fallback() {
             return Err(e);

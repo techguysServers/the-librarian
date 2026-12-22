@@ -99,7 +99,7 @@ fn write_private(file: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Write `text` atomically (temp file, then rename).
-fn write_atomic(file: &Path, text: &str) -> Result<()> {
+pub fn write_atomic(file: &Path, text: &str) -> Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
     }
@@ -241,8 +241,8 @@ fn system_host_name() -> String {
 
 /// What this librarian sends. Raised when a push gains or corrects something Milestone should also
 /// get for sessions it already accepted: 1 added the skills used, 2 the active time, 3 took
-/// waits out of it.
-pub const FORMAT: u32 = 3;
+/// waits out of it, 4 sends the sessions 3 left out because their figures had not changed.
+pub const FORMAT: u32 = 4;
 
 /// `usage-state.json`: what was pushed and accepted, per session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
