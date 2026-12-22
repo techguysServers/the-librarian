@@ -1289,7 +1289,7 @@ fn usage_connect_in_the_cloud_saves_nothing() {
     // the user adds it, so the agent does not improvise.
     let (code, _, err) = librarian_with(h, &["usage", "connect"], &env, None);
     assert_eq!(code, 1);
-    for text in ["Connect a cloud environment", "add it as LIBRARIAN_USAGE_TOKEN in this environment's settings", "never put it in a secret"] {
+    for text in ["Settings, Librarian, Connect", "save it in this environment's settings", "Never ask for the key in chat"] {
         assert!(err.contains(text), "{text}: {err}");
     }
     let (_, out, _) = librarian_with(h, &["usage", "status", "--json"], &env, None);
@@ -2201,6 +2201,51 @@ fn installs_the_skills_milestone_serves() {
     let (code, _, err) = run(&["worktree", "add", "team", "x"]);
     assert_eq!(code, 1);
     assert!(err.contains("comes from Milestone"), "{err}");
+}
+
+#[test]
+fn a_cloud_environment_needs_no_config_repo() {
+    let (home, repo) = (tempdir().unwrap(), tempdir().unwrap());
+    let (h, r) = (home.path(), repo.path());
+    create_marketplace(r);
+    let served: Served = std::sync::Arc::new(std::sync::Mutex::new(pack(r)));
+    let server = skills_server(served.clone());
+    let env = [
+        ("LIBRARIAN_MILESTONE_URL", server.url.as_str()),
+        ("LIBRARIAN_USAGE_TOKEN", GOOD),
+        ("LIBRARIAN_NO_UPDATE_CHECK", "1"),
+        ("LIBRARIAN_GITHUB_TOKEN", ""),
+        ("CLAUDE_CODE_REMOTE", "true"),
+    ];
+    let run = |args: &[&str]| librarian_with(h, args, &env, None);
+
+    let (code, out, err) = run(&["cloud", "setup", "--link-dir", h.join("bin").to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let settings = json_of(&fs::read_to_string(h.join(".claude/settings.json")).unwrap());
+    assert_eq!(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"], "librarian cloud session");
+
+    // Without a key the session starts anyway and says what is missing.
+    let no_key = tempdir().unwrap();
+    let (code, out, _) = librarian_with(no_key.path(), &["cloud", "session"], &[&env[..1], &[("LIBRARIAN_USAGE_TOKEN", "")], &env[2..]].concat(), None);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("librarian: setup failed (") && out.contains("not signed in to Milestone"), "{out}");
+
+    let (code, out, err) = run(&["cloud", "session"]);
+    assert_eq!((code, out.lines().next()), (0, Some("librarian: skills synced")), "{out}{err}");
+    assert!(h.join(".claude/skills/grilling/SKILL.md").is_file());
+    let log = fs::read_to_string(h.join(".local/share/librarian/cloud-session.log")).unwrap();
+    assert!(!log.contains("LIBRARIAN_GITHUB_TOKEN"), "no GitHub token is needed: {log}");
+
+    // Published later: `librarian pull`, as the session's agent is told, and the next session.
+    for name in ["later", "later-still"] {
+        write(&r.join(format!("plugins/engineering/skills/{name}/SKILL.md")), &format!("---\nname: {name}\ndescription: New.\n---\nBody.\n"));
+        commit_all(r, name);
+        *served.lock().unwrap() = pack(r);
+        let args: &[&str] = if name == "later" { &["pull"] } else { &["cloud", "session"] };
+        let (code, out, err) = run(args);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(h.join(format!(".claude/skills/{name}/SKILL.md")).is_file(), "{out}{err}");
+    }
 }
 
 #[test]

@@ -207,7 +207,7 @@ pub fn is_remote() -> bool {
 /// user can edit. Agents tend to improvise (secrets, dummy values); this says exactly what to do.
 pub fn cloud_token_hint(endpoint: &str) -> String {
     format!(
-        "tell the user to get a key in Milestone ({endpoint}: their team's Settings, Connected machines, Connect a cloud environment) and add it as {TOKEN_ENV} in this environment's settings (the cloud environment menu in the title bar, Edit, Environment variables); it applies from the next session. Never ask for the key in chat, and never put it in a secret, script or variable yourself"
+        "tell the user to get a key in Milestone ({endpoint}: their team's Settings, Librarian, Connect) and follow the steps shown there to save it in this environment's settings. Never ask for the key in chat, and never put it in a script or variable"
     )
 }
 

@@ -291,6 +291,9 @@ The installer downloads a prebuilt binary in about 2 seconds. `cargo install` is
 session whose GitHub proxy refuses the download (it has, for repos not attached to the session): it
 builds from crates.io, in about 40 seconds.
 
+**Without a config repo**, leave `--remote` out: sessions get the skills your team's Milestone
+serves (one `milestone` source), and need no GitHub token, only the Milestone key below.
+
 **A repo's own packages** go in `scripts/cloud-setup.sh` in that repo, not in the setup script:
 
 ```bash
@@ -308,7 +311,7 @@ successful run; when they differ it runs the script again in the background and 
 which file to watch before it builds. The scripts don't see librarian's tokens. To run them
 yourself: `librarian cloud repos`.
 
-Then add `LIBRARIAN_GITHUB_TOKEN` (the token above; `--token-env` picks another name) to the
+With `--remote`, add `LIBRARIAN_GITHUB_TOKEN` (the token above; `--token-env` picks another name) to the
 environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--link-dir`), makes
 `librarian cloud session --remote <url>` the first SessionStart hook (replacing the older
 `librarian-bootstrap` hook) and applies `claude-settings --apply --usage-hook`. Each session,
@@ -321,7 +324,8 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
    librarian.toml, one git credential helper per exact repo (never the whole owner, so the
    session's own access to its attached repos is untouched);
 3. clones the config, or pulls it when the environment's cache already has a copy (a failed pull
-   is logged and the copy is synced as it is), and runs `librarian update`: team sources move to
+   is logged and the copy is synced as it is; without `--remote`, it writes a config with one
+   `milestone` source), and runs `librarian update`: team sources move to
    their latest commit, so a skill the team published today is in today's sessions, even if
    nobody has run `librarian update` on a laptop since. It prints `librarian: skills synced` (or
    `librarian: updated X -> Y, skills synced`) and a line telling the session's agent that skills
@@ -336,11 +340,14 @@ environment variables. `cloud setup` links librarian into `/usr/local/bin` (`--l
 With limited network access, keep **Allow package managers** checked (crates.io) and add
 `app.groupmilestones.com` for usage reporting and a `milestone` source.
 
-To report token usage and session health from cloud sessions too, get a key in Milestone (your team's Settings,
-Connected machines, **Connect a cloud environment**) and add it as `LIBRARIAN_USAGE_TOKEN` to the
-environment variables. `cloud setup` already added the Stop hook; it does nothing in a session
+To report token usage and session health from cloud sessions too, get a key in Milestone (your
+team's Settings, Librarian, **Connect**). Anyone who uses the environment can read its variables, so
+save the key as a network secret instead, where the environment has them: host
+`app.groupmilestones.com`, header `Authorization`, prefix `Bearer`. Claude Code adds it to the
+requests and the session never sees it. Then set `LIBRARIAN_USAGE_TOKEN` to any placeholder, such as
+`mlst_network-secret`, which turns reporting on. `cloud setup` already added the Stop hook; it does nothing in a session
 without the token (see [Usage reporting](#usage-reporting-milestone)). A `milestone` source needs the
-same variable, with a key that includes the team's skills. Sessions report as host
+same, with a key that includes the team's skills. Sessions report as host
 `cloud`. In a cloud session, `librarian usage status` and `usage connect` give these steps when the
 token is missing.
 
@@ -363,8 +370,8 @@ token is missing.
 | `librarian claude-settings [--apply] [--usage-hook]` | The Claude Code settings librarian needs; `--apply` adds the missing ones. `--usage-hook` wants the usage Stop hook even without a token (for a cloud setup script). See [Claude Code settings](#claude-code-settings) |
 | `librarian self-update [--check] [--no-sync]` | Install the latest release over this binary, check its version, then `sync` with it (skipped without a `librarian.toml`). `--check` only compares versions. A development build under `target/` is refused |
 | `librarian background on\|off\|status\|run` | Keep librarian and the skills up to date with nobody asking. `status --check` exits 1 when it is off, not installed or failing for over a day. See [In the background](#always-up-to-date-in-the-background) |
-| `librarian cloud setup --remote <url> [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook, then run each repo's `scripts/cloud-setup.sh`. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
-| `librarian cloud session --remote <url> [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config, install the latest team skills (`update`), report the session's health when there is a usage token, print one line. Always exits 0 |
+| `librarian cloud setup [--remote <url>] [--token-env <name>] [--link-dir <dir>] [--json]` | For a Claude Code cloud environment's setup script: link librarian where hooks find it and add the `librarian cloud session` SessionStart hook and the usage Stop hook, then run each repo's `scripts/cloud-setup.sh`. See [cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes) |
+| `librarian cloud session [--remote <url>] [--token-env <name>]` | The SessionStart hook: update librarian, give the token to the config and source repos, clone or pull the config (without `--remote`: the skills Milestone serves), install the latest team skills (`update`), report the session's health when there is a usage token, print one line. Always exits 0 |
 | `librarian cloud repos [--json]` | Run `scripts/cloud-setup.sh` in the current repo, or in each repo directly in the current folder, at the same time. Skips a repo whose script and lockfiles have not changed since it last succeeded. Exits 1 when one fails |
 
 `stats` and `explain` read local logs only: Claude Code transcripts in `~/.claude/projects` and
@@ -500,8 +507,9 @@ This covers cloud session health too, except when the config could not be cloned
 `exclude` to read then, so that report names the session's repos.
 
 **Claude Code cloud:** the container is thrown away, so `connect` saves nothing there. Get a key
-in Milestone (your team's Settings, Connected machines, **Connect a cloud environment**), set it as
-`LIBRARIAN_USAGE_TOKEN` in the environment's settings (`printf %s "$LIBRARIAN_USAGE_TOKEN" |
+in Milestone (your team's Settings, Librarian, **Connect**) and save it as a network secret with
+`LIBRARIAN_USAGE_TOKEN` set to a placeholder, or as `LIBRARIAN_USAGE_TOKEN` itself
+([cloud sessions](#install-anywhere-cloud-sessions-ci-agent-sandboxes); `printf %s "$LIBRARIAN_USAGE_TOKEN" |
 librarian usage connect --token-stdin` checks it). The Stop hook comes from `librarian cloud setup`
 in the setup script, or `librarian claude-settings --apply --usage-hook`. When the token is missing in a cloud session, `usage status`
 and `usage connect` give these steps, worded for the agent to pass on.
